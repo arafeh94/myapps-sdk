@@ -17,6 +17,7 @@ static class Notes
             cloud.SendEverything += () => { lock (notes) foreach (var n in notes) cloud.Save(n.Key, n.Value); };
             cloud.SignedOut += () => Console.WriteLine("Signed out.");
             cloud.Start();
+            if (!cloud.HasMyApps) { Console.WriteLine("Get My Apps first."); cloud.OpenMyApps().Wait(); return; }
             if (!cloud.IsSignedIn) cloud.SignIn().Wait();
             Console.WriteLine("Hello " + cloud.Name + ". Write a note, or press Enter to stop.");
             for (string line; !string.IsNullOrEmpty(line = Console.ReadLine()); )

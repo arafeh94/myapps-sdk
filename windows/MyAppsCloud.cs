@@ -7,9 +7,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Net;
-using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -17,7 +18,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
-using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace MyAppsSdk
 {
@@ -30,7 +31,7 @@ namespace MyAppsSdk
 
     public enum CloudStatus { SignedOut, Connecting, UpToDate, Offline, Full }
 
-    /// <summary>What the server or Google answered when something was refused.</summary>
+    /// <summary>What My Apps or its server answered when something was refused.</summary>
     public sealed class CloudException : Exception
     {
         public readonly string Code;
@@ -44,12 +45,9 @@ namespace MyAppsSdk
         /// <summary>A folder of the app. The SDK keeps its key and the changes not sent yet there, encrypted for this Windows user.</summary>
         public string Folder;
         public string Server = "https://ocivm0.tail663633.ts.net:10000";
-        public string GoogleClient = "106179346401-ubme1mokgu1ht0ffi5ob9ttlhtrhsfq7.apps.googleusercontent.com";
-        public string DeviceName = Environment.MachineName;
-        /// <summary>Opens the sign-in page. Only tests change this.</summary>
-        public Action<string> OpenBrowser = delegate(string url) { using (Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })) { } };
-        /// <summary>Tells this PC from the others. Only tests change this.</summary>
-        public string Machine;
+        /// <summary>Where My Apps is, and what it listens on. Only tests change these.</summary>
+        public string MyApps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "MyApps", "MyApps.exe");
+        public string MyAppsPipe;
         public Action<Exception> Log = delegate { };
     }
 
@@ -143,24 +141,15 @@ namespace MyAppsSdk
 
         // ---------------------------------------------------------------- signing in and out
 
-        /// <summary>Opens the browser at Google and waits until the person is back.</summary>
+        /// <summary>My Apps is on this PC. Without it nobody can sign in: offer <see cref="OpenMyApps"/>, which then opens its download page.</summary>
+        public bool HasMyApps { get { return File.Exists(o.MyApps); } }
+
+        /// <summary>My Apps asks the person, who signs in there when needed. Throws a CloudException: no-store, cancelled, offline, busy, ...</summary>
         public Task SignIn(CancellationToken cancel = default(CancellationToken))
         {
             return Task.Run(delegate
             {
-                var verifier = Url64(Random(32)); var state = Url64(Random(16)); string challenge; using (var sha = SHA256.Create()) challenge = Url64(sha.ComputeHash(Encoding.ASCII.GetBytes(verifier)));
-                var door = new TcpListener(IPAddress.Loopback, 0); door.Start(); string code, back;
-                using (cancel.Register(door.Stop))
-                    try
-                    {
-                        back = "http://127.0.0.1:" + ((IPEndPoint)door.LocalEndpoint).Port + "/";
-                        o.OpenBrowser("https://accounts.google.com/o/oauth2/v2/auth?response_type=code&prompt=select_account&scope=" + Uri.EscapeDataString("openid email profile") + "&client_id=" + Uri.EscapeDataString(o.GoogleClient)
-                            + "&redirect_uri=" + Uri.EscapeDataString(back) + "&code_challenge_method=S256&code_challenge=" + challenge + "&state=" + state);
-                        code = WaitForCode(door, state, cancel);
-                    }
-                    finally { door.Stop(); }
-                var answer = Ask("POST", "/v1/sign-in", new Dictionary<string, object> { { "app", o.Package }, { "code", code }, { "verifier", verifier }, { "redirectUri", back },
-                    { "device", new Dictionary<string, object> { { "platform", "windows" }, { "name", o.DeviceName }, { "os", WindowsName() }, { "machine", o.Machine ?? MachineId() } } } }, null);
+                var answer = AskMyApps(new Dictionary<string, object> { { "v", 1 }, { "want", "key" }, { "app", o.Package } }, cancel);
                 cancel.ThrowIfCancellationRequested();
                 lock (gate)
                 {
@@ -171,44 +160,64 @@ namespace MyAppsSdk
             }, cancel);
         }
 
-        static string WaitForCode(TcpListener door, string state, CancellationToken cancel)
+        /// <summary>Opens My Apps on the person's account, or the page to get it when it is not on this PC.</summary>
+        public Task OpenMyApps()
         {
-            var until = DateTime.UtcNow.AddMinutes(10);
-            while (true)
+            return Task.Run(delegate
             {
-                if (cancel.IsCancellationRequested) throw new OperationCanceledException(cancel);
-                if (DateTime.UtcNow > until) throw new CloudException("Signing in took too long. Try again.", "too-long");
+                if (HasMyApps) AskMyApps(new Dictionary<string, object> { { "v", 1 }, { "want", "open" } }, CancellationToken.None);
+                else using (Process.Start(new ProcessStartInfo(o.Server + "/") { UseShellExecute = true })) { }
+            });
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetNamedPipeServerProcessId(IntPtr pipe, out uint process);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint process);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder name, ref int size);
+        [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint process);
+
+        /// <summary>One line of JSON to My Apps on this PC, and one back. Starts it when it is not running.</summary>
+        Dictionary<string, object> AskMyApps(Dictionary<string, object> ask, CancellationToken cancel)
+        {
+            if (!HasMyApps) throw new CloudException("Signing in needs My Apps on this PC.", "no-store");
+            string pipe = o.MyAppsPipe; if (pipe == null) using (var me = WindowsIdentity.GetCurrent()) pipe = "MyApps." + me.User;
+            // Identification: whoever listens there can see who asks, but can't act as this person.
+            using (var p = new NamedPipeClientStream(".", pipe, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification))
+            using (cancel.Register(p.Dispose))
                 try
                 {
-                    if (!door.Pending()) { Thread.Sleep(50); continue; }
-                    using (var c = door.AcceptTcpClient())
-                    {
-                        c.ReceiveTimeout = c.SendTimeout = 3000; var s = c.GetStream(); var line = FirstLine(s); // "GET /?code=..&state=.. HTTP/1.1"
-                        var m = Regex.Match(line, @"\AGET /\?(\S*) HTTP/1\.[01]\z"); var q = new Dictionary<string, string>();
-                        if (m.Success) foreach (var p in m.Groups[1].Value.Split('&')) { var i = p.IndexOf('='); if (i > 0) q[p.Substring(0, i)] = Uri.UnescapeDataString(p.Substring(i + 1).Replace('+', ' ')); }
-                        string code, given, error; var ours = q.TryGetValue("state", out given) && given == state; // anything else on this PC can knock here too
-                        q.TryGetValue("code", out code); q.TryGetValue("error", out error);
-                        Reply(s, !ours ? "404 Not Found" : "200 OK", !ours ? "Nothing here." : code != null ? "You can close this tab and go back to the app." : "You did not sign in. You can close this tab.");
-                        if (ours && code != null) return code;
-                        if (ours) throw new CloudException("Signing in was cancelled.", "cancelled");
-                    }
+                    Reach(p, cancel); uint id; if (!GetNamedPipeServerProcessId(p.SafePipeHandle.DangerousGetHandle(), out id) || !IsMyApps(id)) throw new CloudException("Another program answered for My Apps.", "not-my-apps");
+                    AllowSetForegroundWindow(id); // its question may come to the front
+                    var b = Encoding.UTF8.GetBytes(Json().Serialize(ask) + "\n"); p.Write(b, 0, b.Length); p.Flush(); Dictionary<string, object> said;
+                    using (var s = new StreamReader(p, Encoding.UTF8)) { var line = s.ReadLine(); if (line == null) throw new CloudException("My Apps was closed. Try again.", "cancelled"); said = Json().Deserialize<Dictionary<string, object>>(line); }
+                    object code, text; if (said.TryGetValue("error", out code)) { said.TryGetValue("message", out text); throw new CloudException(text as string ?? "My Apps said no.", code as string); }
+                    return said;
                 }
-                catch (IOException) { } // a browser that knocks and leaves
-                catch (SocketException) { if (!cancel.IsCancellationRequested) Thread.Sleep(50); }
-                catch (InvalidOperationException) { if (!cancel.IsCancellationRequested) throw; }
+                catch (Exception e)
+                {
+                    if (cancel.IsCancellationRequested) throw new OperationCanceledException(cancel);
+                    if (e is IOException || e is ObjectDisposedException || e is UnauthorizedAccessException || e is ArgumentException) throw new CloudException("My Apps did not answer. Try again.", "no-answer", e); throw;
+                }
+        }
+        void Reach(NamedPipeClientStream p, CancellationToken cancel)
+        {
+            var until = DateTime.UtcNow.AddSeconds(20); var started = false;
+            while (true)
+            {
+                cancel.ThrowIfCancellationRequested();
+                try { p.Connect(started ? 500 : 1000); return; }
+                catch (TimeoutException) { }
+                if (!started) { started = true; using (Process.Start(new ProcessStartInfo(o.MyApps, "--background") { UseShellExecute = true })) { } }
+                else if (DateTime.UtcNow > until) throw new CloudException("Update My Apps, then try again.", "old-store");
             }
         }
-        /// <summary>Reads the whole request: closing with something unread would cut the browser off before it gets the answer.</summary>
-        static string FirstLine(Stream s)
+        /// <summary>Another program could wait at the same pipe and hand out a key to its own account.</summary>
+        bool IsMyApps(uint process)
         {
-            var b = new StringBuilder(); int c; while (b.Length < 32000 && (c = s.ReadByte()) >= 0) { b.Append((char)c); if (c == '\n' && b.Length > 3 && b.ToString(b.Length - 4, 4) == "\r\n\r\n") break; }
-            var all = b.ToString(); var end = all.IndexOf('\r'); return end < 0 ? "" : all.Substring(0, end);
-        }
-        static void Reply(Stream s, string status, string text)
-        {
-            var page = Encoding.UTF8.GetBytes("<!doctype html><meta charset=utf-8><meta name=color-scheme content='light dark'><title>My Apps</title><body style='font:18px Segoe UI,sans-serif;display:grid;place-items:center;height:90vh'>" + text);
-            var head = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\ncontent-type: text/html; charset=utf-8\r\ncontent-security-policy: default-src 'none'; style-src 'unsafe-inline'\r\ncontent-length: " + page.Length + "\r\nconnection: close\r\n\r\n");
-            s.Write(head, 0, head.Length); s.Write(page, 0, page.Length); s.Flush();
+            using (var h = OpenProcess(0x1000, false, process))
+            {
+                var name = new StringBuilder(1024); var size = name.Capacity;
+                return !h.IsInvalid && QueryFullProcessImageName(h, 0, name, ref size) && string.Equals(Path.GetFullPath(name.ToString()), Path.GetFullPath(o.MyApps), StringComparison.OrdinalIgnoreCase);
+            }
         }
 
         /// <summary>Signs this app out here. When the server can't be reached the key is still forgotten on this PC.</summary>
@@ -409,18 +418,6 @@ namespace MyAppsSdk
             try { return File.Exists(file) ? Json().Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(file), null, DataProtectionScope.CurrentUser))) : null; }
             catch (Exception e) { if (!(e is CryptographicException || e is ArgumentException || e is IOException || e is InvalidOperationException)) throw; o.Log(e); return null; } // damaged, or from another PC: sign in again
         }
-
-        static string MachineId()
-        {
-            using (var h = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64)) using (var k = h.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography")) using (var me = WindowsIdentity.GetCurrent()) using (var sha = SHA256.Create())
-                return Url64(sha.ComputeHash(Encoding.UTF8.GetBytes("myapps|" + (k == null ? Environment.MachineName : k.GetValue("MachineGuid")) + "|" + me.User)));
-        }
-        static string WindowsName()
-        {
-            using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion")) { int build; return int.TryParse(k == null ? "" : k.GetValue("CurrentBuildNumber") as string, out build) && build < 22000 ? "Windows 10" : "Windows 11"; }
-        }
-        static byte[] Random(int n) { var b = new byte[n]; using (var r = RandomNumberGenerator.Create()) r.GetBytes(b); return b; }
-        static string Url64(byte[] b) { return Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_'); }
 
         public void Dispose()
         {

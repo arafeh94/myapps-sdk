@@ -1,6 +1,6 @@
 # My Apps SDK
 
-Lets an app sign in with Google and keep its data the same on all of a person's devices. Changes are sent at once and arrive by
+Lets an app sign in with the person's My Apps account and keep its data the same on all of a person's devices. Changes are sent at once and arrive by
 themselves; nothing asks every minute.
 
 | Platform | Where | State |
@@ -9,6 +9,11 @@ themselves; nothing asks every minute.
 | Android | - | Not built yet |
 
 The server is part of [My Apps](https://github.com/arafeh94/myapps). **It is not live yet**, so signing in does not work for now.
+
+## Signing in
+
+Only My Apps itself signs in with Google. An app asks My Apps on the same device, which asks the person once ("Let ClipVault use your
+account?") and gives the app a key that reaches only that app's data. So signing in needs My Apps on the device; syncing afterwards does not.
 
 ## Versions
 

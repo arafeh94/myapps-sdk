@@ -10,7 +10,8 @@ cloud.SendEverything += () => cloud.Save(everything.Select(x => new CloudChange 
 cloud.SignedOut += () => ShowSignedOut();
 cloud.Start();
 
-await cloud.SignIn();          // opens the browser at Google
+if (!cloud.HasMyApps) await cloud.OpenMyApps(); // opens the page to get it
+await cloud.SignIn();          // My Apps asks the person
 cloud.Save("pin-42", json);    // returns at once, also offline
 cloud.Delete("pin-42");
 ```
@@ -19,5 +20,9 @@ cloud.Delete("pin-42");
 - `Changed`: when it returns, the changes count as received. If it throws, they come again. Don't call `Save` for them.
 - `SendEverything`: after signing in, the app sends all it has, each with the time it really changed. The newer one wins.
 - An item is text up to 512 KB. Its id is 1 to 100 letters, digits or `_ . : -`. **Ids are not encrypted**: use random ones.
-- The server must know the app: its name goes in `cloud/apps.json` of [myapps](https://github.com/arafeh94/myapps).
+- `SignIn` throws a `CloudException`. Its `Code`: `cancelled` (the person said no), `no-store` (My Apps is not here), `old-store` (it is too old),
+  `unknown-app`, `busy`, `offline`. The message can be shown as it is.
+- My Apps gives a key only to the copy of the app that it knows from the store, at its installed place. So the app must be in the store.
+- `OpenMyApps` opens the person's account in My Apps.
+- The server must know the app too: its name goes in `cloud/apps.json` of [myapps](https://github.com/arafeh94/myapps).
 - A small app that uses it is in `example/`.
