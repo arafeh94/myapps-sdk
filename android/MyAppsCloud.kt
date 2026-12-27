@@ -103,7 +103,7 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
         val s = HashMap<String, String>()
         db.rawQuery("SELECT k, v FROM state", null).use { while (it.moveToNext()) s[it.getString(0)] = it.getString(1) }
         if (s["signedIn"] == "1") {
-            signedIn = true; name = s["name"]; email = s["email"]; epoch = s["epoch"]; fresh = s["fresh"] == "1"
+            signedIn = true; name = s["name"]; email = s["email"]; epoch = s["epoch"]?.takeIf { it != "null" }; fresh = s["fresh"] == "1"
             last = s["last"]?.toLong() ?: 0; newest = s["newest"]?.toLong() ?: 0; item = s["item"]?.toInt() ?: MAX_ITEM; now = CloudStatus.Connecting
         }
     }
@@ -278,7 +278,7 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
             db.beginTransaction()
             try {
                 sent.forEach { db.delete("outbox", "n = ?", arrayOf("${it.first}")) } // one that changed again meanwhile has another number, and stays
-                if (epoch == null) epoch = answer.getString("epoch")
+                if (epoch == null) epoch = epochOf(answer)
                 write(); db.setTransactionSuccessful()
             } finally { db.endTransaction() }
         }
@@ -321,11 +321,13 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
         synchronized(gate) {
             if (t != turn) return false
             val more = answer.getBoolean("more")
-            epoch = if (answer.isNull("epoch")) null else answer.getString("epoch"); last = answer.getLong("last"); newest = maxOf(newest, top); if (!more) fresh = false
+            epoch = epochOf(answer); last = answer.getLong("last"); newest = maxOf(newest, top); if (!more) fresh = false
             write(); return more
         }
     }
 
+    /** None while the account has nothing for this app. Android's getString would make the word "null" of that, and an SDK before 27 December 2026 kept it. */
+    private fun epochOf(answer: JSONObject): String? = if (answer.isNull("epoch")) null else answer.getString("epoch")
     /** Nothing this phone knows about the account's numbers counts any more. */
     private fun startAgain() { epoch = null; last = 0; fresh = true; asked = false }
 
