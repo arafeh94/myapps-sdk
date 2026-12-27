@@ -58,6 +58,7 @@ var two = await cloud.AskParts(message, "Reply in two ways: formal is polite, ca
 - The errors have the same words as codes (`off`, `no-ai`, `needs-allow`, `limit` ...), and `expired`, `failed`, `question-too-big`, `answer-too-big`, `too-many`, `offline`. The message can be shown.
 - Android: everything returns at once and calls back on the main thread, and after `cancel` there nothing is called. While `live`, a new state comes by itself; otherwise reading `ai`
   looks again when it is older than half a minute.
+- Android: an app can have 2 questions open at once, and all apps together 4. One more is `too-many`: wait for an answer first.
 - Windows: cancelling ends the task as cancelled, but a task can have ended just before the `await` goes on. So look at the token once more, as above.
 - Windows says `Off` also when My Apps isn't running. `Ask` and `AllowAi` start it, so leave the button there.
 - In parts, all of them come or it is `failed`. 1 to 8 names, each like `[a-z][a-z0-9_]{0,31}`.
