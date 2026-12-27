@@ -559,7 +559,7 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
                 while (true) {
                     val said = t.trying { say("POST /v1/files/$id/get", JSONObject()) }; val size = said.getJSONObject("file").getLong("size")
                     if (part.length() > size) part.delete()
-                    if (part.length() == size) break
+                    if (part.length() == size) { t.moved(size, size, progress); break }
                     val before = part.length()
                     try { receive(t, id, said.getString("ticket"), part, size, progress) } catch (e: IOException) { if (part.length() > before) t.tries = 0; t.rest(e) }
                 }
@@ -580,11 +580,10 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
 
         private fun <T> transfer(id: String, network: Network?, failed: (CloudException) -> Unit, done: (T) -> Unit, work: (CloudTransfer) -> T): CloudTransfer {
             require(fileId.matches(id)) { "An id has 32 hex digits" }
-            val t = CloudTransfer(network)
+            val t = CloudTransfer(network); val (before, free) = synchronized(going) { val b = going[id]; if (b != null && !b.over) b to false else { going[id] = t; b to true } }
             later(t, failed, done, { synchronized(going) { if (going[id] === t) going.remove(id) } }) {
-                val before = synchronized(going) { going[id]?.also { if (!it.over) throw CloudException("This file is on its way already.", "going") } }
+                if (!free) throw CloudException("This file is on its way already.", "going")
                 before?.ended?.await(60, TimeUnit.SECONDS) // it was cancelled, and still writes its last bytes
-                synchronized(going) { if (going[id].let { it != null && it !== before }) throw CloudException("This file is on its way already.", "going"); going[id] = t }
                 work(t)
             }
             return t
