@@ -1,6 +1,7 @@
 // My Apps SDK for Android: one file, for any app of the store. Copy it into the app; nothing else is needed.
 // The app needs no internet permission: everything goes through My Apps on the same phone. In the manifest it needs:
 //     <queries><package android:name="com.arafeh.myapps" /></queries>
+// Making and starting a Cloud does nothing with My Apps: only signing in and openMyApps do, so an app works for everybody without it.
 // How to use it: https://github.com/arafeh94/myapps-sdk    MIT licence
 package com.arafeh.myapps.sdk
 
@@ -65,7 +66,7 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
     private val wake = Semaphore(0)
     private var name: String? = null; private var email: String? = null; private var epoch: String? = null
     private var signedIn = false; private var fresh = false; private var asked = false
-    private var last = 0L; private var newest = 0L; private var clock = 0L
+    private var last = 0L; private var newest = 0L; private var clock = 0L; private var item = MAX_ITEM
     private var turn = 0; private var started = false; private var closed = false
     private var now = CloudStatus.SignedOut
     private var line: Closeable? = null; private var listening = false; private var wanted = false
@@ -75,7 +76,7 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
         db.rawQuery("SELECT k, v FROM state", null).use { while (it.moveToNext()) s[it.getString(0)] = it.getString(1) }
         if (s["signedIn"] == "1") {
             signedIn = true; name = s["name"]; email = s["email"]; epoch = s["epoch"]; fresh = s["fresh"] == "1"
-            last = s["last"]?.toLong() ?: 0; newest = s["newest"]?.toLong() ?: 0; now = CloudStatus.Connecting
+            last = s["last"]?.toLong() ?: 0; newest = s["newest"]?.toLong() ?: 0; item = s["item"]?.toInt() ?: MAX_ITEM; now = CloudStatus.Connecting
         }
     }
 
@@ -85,6 +86,11 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
     val status get() = synchronized(gate) { now }
     /** Everything the account has is still on its way to this phone for the first time. */
     val firstTime get() = synchronized(gate) { signedIn && fresh }
+    /**
+     * The biggest item that can be saved now, in bytes of UTF-8. The server and the My Apps on this phone say it: 512 KB before this app ever
+     * reached them, known by the time sendEverything is called, and it can change later. So ask every time.
+     */
+    val itemLimit get() = synchronized(gate) { item }
     /** How many changes were not sent yet. */
     val notSent get() = db.compileStatement("SELECT count(*) FROM outbox").use { it.simpleQueryForLong().toInt() }
 
@@ -112,9 +118,10 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
     fun save(id: String, text: String) = save(listOf(CloudChange(id, text)))
     fun delete(id: String) = save(listOf(CloudChange(id, null)))
     fun save(changes: List<CloudChange>) {
+        val most = itemLimit
         for (c in changes) {
             require(goodId.matches(c.id)) { "An id has 1 to 100 letters, digits or _ . : -" }
-            require(c.text == null || c.text.length <= MAX_ITEM / 3 || c.text.toByteArray().size <= MAX_ITEM) { "Too big to sync: ${c.id}" }
+            require(c.text == null || c.text.length <= MAX_ITEM / 3 || c.text.toByteArray().size <= most) { "Too big to sync: ${c.id}" }
         }
         if (changes.isEmpty()) return
         synchronized(gate) {
@@ -125,7 +132,7 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
                     // Never older than what this phone already received, even when its clock is behind.
                     val at = if (c.at == 0L) maxOf(System.currentTimeMillis() + clock, newest + 1).also { newest = it } else c.at
                     if ((waiting(c.id) ?: Long.MIN_VALUE) > at) continue
-                    db.insertWithOnConflict("outbox", null, ContentValues().apply { put("id", c.id); put("at", at); put("text", c.text) }, SQLiteDatabase.CONFLICT_REPLACE)
+                    db.insertWithOnConflict("outbox", null, ContentValues().apply { put("id", c.id); put("at", at); put("text", if (c.text == null || c.text.length <= MAX_ITEM / 3) c.text else String(c.text.toByteArray())) } /* half a sign becomes one byte, as when it was measured */, SQLiteDatabase.CONFLICT_REPLACE)
                 }
                 write(); db.setTransactionSuccessful()
             } finally { db.endTransaction() }
@@ -187,11 +194,11 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
             try {
                 Thread.sleep(200) // things often change together
                 if (synchronized(gate) { t == turn && fresh && !asked }) {
+                    askLimit(t)
                     onMain { listener.sendEverything() }
                     synchronized(gate) { if (t == turn) asked = true }
                 }
-                var full = false
-                try { while (send(t)) { /* more */ } } catch (e: CloudException) { if (e.code != "full") throw e; full = true }
+                val full = !sendAll(t)
                 while (receive(t)) { /* more */ }
                 if (synchronized(gate) { t != turn }) { wake.release(); wait = 0; continue }
                 say(if (full) CloudStatus.Full else CloudStatus.UpToDate); wait = if (full) 5 * 60_000L else 0
@@ -204,24 +211,38 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
         }
     }
 
-    /** Sends one batch. True when there may be more. */
-    private fun send(t: Int): Boolean {
+    /** False when the account has no room for all of it. */
+    private fun sendAll(t: Int): Boolean {
+        var tries = 1
+        while (true) {
+            try { while (send(t)) { /* more */ }; return true }
+            catch (e: CloudException) {
+                if (e.code == "item-too-big" && tries < 3) { tries++; askLimit(t); continue } // the server allows less than before
+                if (e.code != "full") throw e
+                if (tries++ == 3 || db.compileStatement("SELECT count(*) FROM outbox WHERE text IS NULL").use { it.simpleQueryForLong() } == 0L) return false
+                while (send(t, onlyDeleted = true)) { /* what the app deleted since makes room */ }
+            }
+        }
+    }
+
+    /** Sends one batch. True when there may be more. An item that is too big now waits until the server allows it. */
+    private fun send(t: Int, onlyDeleted: Boolean = false): Boolean {
         val sent = ArrayList<Pair<Long, String>>(); val changes = JSONArray(); val body = JSONObject()
         synchronized(gate) {
             if (t != turn) return false
-            var size = 0
-            db.rawQuery("SELECT n, id, at, text FROM outbox ORDER BY at, n LIMIT $BATCH", null).use {
+            var size = 0L; val which = if (onlyDeleted) "text IS NULL" else "text IS NULL OR length(CAST(text AS BLOB)) <= $item"
+            db.rawQuery("SELECT n, id, at, length(CAST(text AS BLOB)) FROM outbox WHERE $which ORDER BY at, n LIMIT $BATCH", null).use {
                 while (it.moveToNext()) {
-                    val text = if (it.isNull(3)) null else it.getString(3)
-                    size += 100 + (text?.length ?: 0) * 2
+                    size += 100 + it.getLong(3) * 2
                     if (sent.isNotEmpty() && size > BATCH_BYTES) break
-                    sent.add(it.getLong(0) to it.getString(1)); changes.put(JSONObject().put("id", it.getString(1)).put("at", it.getLong(2)).put("data", text ?: JSONObject.NULL))
+                    val n = it.getLong(0); val text = if (it.isNull(3)) null else textOf(n, it.getInt(3))
+                    sent.add(n to it.getString(1)); changes.put(JSONObject().put("id", it.getString(1)).put("at", it.getLong(2)).put("data", text ?: JSONObject.NULL))
                 }
             }
             if (sent.isEmpty()) return false
             body.put("changes", changes); epoch?.let { body.put("epoch", it) }
         }
-        val answer = ask("POST /v1/sync", body)
+        val answer = ask("POST /v1/sync", body, t)
         synchronized(gate) {
             if (t != turn) return false
             if (answer.has("reset")) { startAgain(); write(); wake.release(); return false }
@@ -232,7 +253,21 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
                 write(); db.setTransactionSuccessful()
             } finally { db.endTransaction() }
         }
-        return notSent > 0
+        return true
+    }
+    /** In pieces, because Android gives at most 2 MB of a row at once. */
+    private fun textOf(n: Long, size: Int): String {
+        val all = ByteArray(size); var at = 0
+        while (at < size) db.rawQuery("SELECT substr(CAST(text AS BLOB), ${at + 1}, 524288) FROM outbox WHERE n = $n", null).use { it.moveToFirst(); val part = it.getBlob(0); part.copyInto(all, at); at += part.size }
+        return all.toString(Charsets.UTF_8)
+    }
+
+    /** Asks for what comes after a number that is never reached: nothing, and the limit with it. */
+    private fun askLimit(t: Int) { ask("GET /v1/sync?after=$NEVER", null, t); synchronized(gate) { if (t == turn) write() } }
+    /** An older server says nothing, and an older My Apps doesn't pass on more. In JSON a byte can take six. */
+    private fun learn(said: JSONObject, most: Int) {
+        val was = item; item = minOf(said.optJSONObject("limits")?.optInt("item", MAX_ITEM) ?: MAX_ITEM, if (most == 0) MAX_ITEM else (most - 1024 * 1024) / 6)
+        if (item > was && notSent > 0) wake.release() // one that was too big may fit now
     }
 
     /** Gets one page of what is new. True when there is more. */
@@ -241,7 +276,7 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
             if (t != turn || (fresh && !asked)) return false
             "GET /v1/sync?after=$last" + (epoch?.let { "&epoch=$it" } ?: "") to fresh
         }
-        val answer = ask(path, null)
+        val answer = ask(path, null, t)
         if (answer.has("reset")) { synchronized(gate) { if (t == turn) { startAgain(); write(); wake.release() } }; return false }
         val list = ArrayList<CloudChange>(); var top = 0L; val changes = answer.getJSONArray("changes")
         synchronized(gate) {
@@ -257,7 +292,7 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
         synchronized(gate) {
             if (t != turn) return false
             val more = answer.getBoolean("more")
-            epoch = answer.getString("epoch"); last = answer.getLong("last"); newest = maxOf(newest, top); if (!more) fresh = false
+            epoch = if (answer.isNull("epoch")) null else answer.getString("epoch"); last = answer.getLong("last"); newest = maxOf(newest, top); if (!more) fresh = false
             write(); return more
         }
     }
@@ -294,13 +329,15 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
     /** Closing can wait for a read that is going on, so never on the caller's thread. */
     private fun closeQuietly(c: Closeable?) { if (c != null) thread(isDaemon = true) { try { c.close() } catch (_: IOException) { } } }
 
-    private fun ask(what: String, body: JSONObject?): JSONObject {
+    /** With a [turn], what the answer says about the limit counts when it is still the same one. */
+    private fun ask(what: String, body: JSONObject?, t: Int = -1): JSONObject {
         val a = door.ask(what, body?.toString())
         if (a.status == 0) { a.body.close(); throw CloudException("Can't reach My Apps.", "offline") }
         if (a.date > 0) synchronized(gate) { val off = a.date - System.currentTimeMillis(); clock = if (off in -5000..5000) 0 else off }
         val text = a.body.use { it.readBytes() }.toString(Charsets.UTF_8)
         val said = try { JSONObject(text) } catch (e: JSONException) { throw CloudException("My Apps answered ${a.status}", null, e) }
         if (a.status >= 400) throw CloudException(said.optString("error", "My Apps answered ${a.status}"), said.optString("code").ifEmpty { null })
+        synchronized(gate) { if (t == turn) learn(said, a.most) }
         return said
     }
 
@@ -317,7 +354,7 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
             else db.insertWithOnConflict("state", null, ContentValues().apply { put("k", k); put("v", v) }, SQLiteDatabase.CONFLICT_REPLACE)
         }
         keep("signedIn", if (signedIn) "1" else "0"); keep("name", name); keep("email", email); keep("epoch", epoch)
-        keep("fresh", if (fresh) "1" else "0"); keep("last", "$last"); keep("newest", "$newest")
+        keep("fresh", if (fresh) "1" else "0"); keep("last", "$last"); keep("newest", "$newest"); keep("item", "$item")
     }
 
     /** For tests: an app keeps its Cloud as long as it runs. */
@@ -331,16 +368,20 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
     }
 
-    /** How questions reach the server. [status] 0 means that it can't be reached. */
+    /** How questions reach the server. A status of 0 means that it can't be reached; [Answer.most] is how many bytes may be asked at once, 0 when nobody said. */
     interface Door { fun ask(what: String, body: String?): Answer }
-    class Answer(val status: Int, val date: Long, val body: InputStream)
+    class Answer(val status: Int, val date: Long, val body: InputStream, val most: Int = 0)
 
     companion object {
         const val MY_APPS = "com.arafeh.myapps"
         const val PAGE = "https://ocivm0.tail663633.ts.net:10000"
+        /** What fits in an item everywhere, also with an older server or My Apps. [itemLimit] is what fits now. */
         const val MAX_ITEM = 512 * 1024
         internal const val AUTHORITY = "com.arafeh.myapps.cloud"
         private const val SIGN_IN = "com.arafeh.myapps.SIGN_IN"
+        private const val NEVER = 9007199254740991
+        // Bytes count double, so a batch has at most a million of them, and in JSON none takes more than six: always under the 8 MB that every
+        // My Apps and server take. Something bigger goes alone, where 25 MB are allowed.
         private const val BATCH = 200
         private const val BATCH_BYTES = 2 * 1024 * 1024
         private val goodId = Regex("[A-Za-z0-9_.:-]{1,100}")
@@ -364,7 +405,7 @@ private class MyAppsDoor(private val app: Context) : Cloud.Door {
             }
             val said = client.call("ask", what, extras) ?: throw CloudException("My Apps did not answer.", "offline")
             @Suppress("DEPRECATION") val pipe = said.getParcelable<ParcelFileDescriptor>("body")
-            return Cloud.Answer(said.getInt("status"), said.getLong("date"), if (pipe == null) ByteArrayInputStream(ByteArray(0)) else Whole(pipe))
+            return Cloud.Answer(said.getInt("status"), said.getLong("date"), if (pipe == null) ByteArrayInputStream(ByteArray(0)) else Whole(pipe), said.getInt("most"))
         } catch (e: RemoteException) { throw CloudException("My Apps was stopped.", "offline", e)
         } catch (e: SecurityException) { throw CloudException("My Apps doesn't know this app.", "not-allowed", e)
         } finally { give?.close(); @Suppress("DEPRECATION") client.release() }
