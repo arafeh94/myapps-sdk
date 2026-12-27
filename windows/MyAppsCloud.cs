@@ -45,6 +45,15 @@ namespace MyAppsSdk
         public CloudException(string message, string code = null, Exception inner = null) : base(message, inner) { Code = code; }
     }
 
+    /// <summary>
+    /// What the AI on this PC can do for this app now. NeedsAllow: offer "Allow", which calls AllowAi. NoAi: no AI is set up on this PC. Off: "AI for
+    /// apps" is off, or My Apps isn't running, which AllowAi and Ask start. NotDeclared: the app's release doesn't say that it uses AI, so hide the
+    /// feature. Limit: enough for today. OldStore: My Apps is missing or from before this, so offer OpenMyApps.
+    /// </summary>
+    public enum AiState { Ready, NeedsAllow, Off, NoAi, NotDeclared, Limit, OldStore }
+    /// <summary>The limits are in bytes, of the text as JSON.</summary>
+    public sealed class CloudAi { public AiState State; public int QuestionLimit = 64 * 1024, AnswerLimit = 256 * 1024; }
+
     public sealed class CloudOptions
     {
         /// <summary>The app's name in the store, such as com.arafeh.clipvault.</summary>
@@ -71,6 +80,7 @@ namespace MyAppsSdk
         // every server takes. Something bigger goes alone, and a server that allows 4 MB for an item takes 25 MB.
         const int Batch = 200, BatchBytes = 2 * 1024 * 1024;
         static readonly Regex GoodId = new Regex(@"\A[A-Za-z0-9_.:-]{1,100}\z");
+        static readonly Regex PartName = new Regex(@"\A[a-z][a-z0-9_]{0,31}\z");
         static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
         sealed class Waiting { public long At; public string Text; }
@@ -199,20 +209,20 @@ namespace MyAppsSdk
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder name, ref int size);
         [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint process);
 
-        /// <summary>One line of JSON to My Apps on this PC, and one back. Starts it when it is not running.</summary>
-        Dictionary<string, object> AskMyApps(Dictionary<string, object> ask, CancellationToken cancel)
+        /// <summary>One line of JSON to My Apps on this PC, and one back. Starts it when it is not running. For the AI some things are said in other words.</summary>
+        Dictionary<string, object> AskMyApps(Dictionary<string, object> ask, CancellationToken cancel, bool ai = false, bool start = true)
         {
-            if (!HasMyApps) throw new CloudException("Signing in needs My Apps on this PC.", "no-store");
+            if (!HasMyApps) throw new CloudException(ai ? "This needs My Apps on this PC." : "Signing in needs My Apps on this PC.", "no-store");
             string pipe = o.MyAppsPipe; if (pipe == null) using (var me = WindowsIdentity.GetCurrent()) pipe = "MyApps." + me.User;
             // Identification: whoever listens there can see who asks, but can't act as this person.
             using (var p = new NamedPipeClientStream(".", pipe, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification))
             using (cancel.Register(p.Dispose))
                 try
                 {
-                    Reach(p, cancel); uint id; if (!GetNamedPipeServerProcessId(p.SafePipeHandle.DangerousGetHandle(), out id) || !IsMyApps(id)) throw new CloudException("Another program answered for My Apps.", "not-my-apps");
+                    Reach(p, cancel, start); uint id; if (!GetNamedPipeServerProcessId(p.SafePipeHandle.DangerousGetHandle(), out id) || !IsMyApps(id)) throw new CloudException("Another program answered for My Apps.", "not-my-apps");
                     AllowSetForegroundWindow(id); // its question may come to the front
                     var b = Bytes(ask).Concat(new[] { (byte)'\n' }).ToArray(); p.Write(b, 0, b.Length); p.Flush(); Dictionary<string, object> said;
-                    using (var s = new StreamReader(p, Encoding.UTF8)) { var line = s.ReadLine(); if (line == null) throw new CloudException("My Apps was closed. Try again.", "cancelled"); said = Parse(Encoding.UTF8.GetBytes(line)); }
+                    using (var s = new StreamReader(p, Encoding.UTF8)) { var line = s.ReadLine(); if (line == null) throw new CloudException("My Apps was closed. Try again.", ai ? "off" : "cancelled"); said = Parse(Encoding.UTF8.GetBytes(line)); }
                     object code, text; if (said.TryGetValue("error", out code)) { said.TryGetValue("message", out text); throw new CloudException(text as string ?? "My Apps said no.", code as string); }
                     return said;
                 }
@@ -222,14 +232,14 @@ namespace MyAppsSdk
                     if (e is IOException || e is ObjectDisposedException || e is UnauthorizedAccessException || e is ArgumentException) throw new CloudException("My Apps did not answer. Try again.", "no-answer", e); throw;
                 }
         }
-        void Reach(NamedPipeClientStream p, CancellationToken cancel)
+        void Reach(NamedPipeClientStream p, CancellationToken cancel, bool start)
         {
             var until = DateTime.UtcNow.AddSeconds(20); var started = false;
             while (true)
             {
                 cancel.ThrowIfCancellationRequested();
-                try { p.Connect(started ? 500 : 1000); return; }
-                catch (TimeoutException) { }
+                try { p.Connect(started ? 500 : start ? 1000 : 200); return; }
+                catch (TimeoutException) { if (!start) throw new CloudException("My Apps isn't running.", "off"); }
                 if (!started) { started = true; using (Process.Start(new ProcessStartInfo(o.MyApps, "--background") { UseShellExecute = true })) { } }
                 else if (DateTime.UtcNow > until) throw new CloudException("Update My Apps, then try again.", "old-store");
             }
@@ -241,6 +251,99 @@ namespace MyAppsSdk
             {
                 var name = new StringBuilder(1024); var size = name.Capacity;
                 return !h.IsInvalid && QueryFullProcessImageName(h, 0, name, ref size) && string.Equals(Path.GetFullPath(name.ToString()), Path.GetFullPath(o.MyApps), StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        // ---------------------------------------------------------------- the AI on this PC: needs My Apps, but no account and no internet for the app
+
+        Task<CloudAi> looking; DateTime lookedAt; volatile int question; // question: its limit, known once My Apps said that it understands questions
+
+        /// <summary>
+        /// What the AI can do for this app now. Cheap: My Apps is asked at most every two seconds, and never started. It fails only for what nobody
+        /// expects. It was true a moment ago; only a question finds out for sure.
+        /// </summary>
+        public Task<CloudAi> GetAi()
+        {
+            lock (gate)
+            {
+                if (looking != null && (!looking.IsCompleted || (DateTime.UtcNow - lookedAt).Duration() < TimeSpan.FromSeconds(2))) return looking;
+                lookedAt = DateTime.UtcNow; return looking = Task.Run(delegate { return AiSaid("ai-state", CancellationToken.None, false); });
+            }
+        }
+
+        /// <summary>After the person pressed "Allow" in this app: My Apps asks them, and this ends with the state afterwards. Starts My Apps when needed.</summary>
+        public Task<CloudAi> AllowAi(CancellationToken cancel = default(CancellationToken))
+        {
+            return Task.Run(delegate { try { return AiSaid("ai-allow", cancel, true); } finally { LookAgain(); } }, cancel);
+        }
+
+        /// <summary>
+        /// Asks the AI on this PC. It only answers: it runs nothing and opens no files. text is what it is about, which may be somebody else's words; what
+        /// the app wants done with it goes in instructions, never into the text. Throws a CloudException with a code: off, needs-allow, limit, expired ...
+        /// Cancelling stops the AI too, and the task ends as cancelled. When it had ended just before, look at the token again after the await.
+        /// </summary>
+        public Task<string> Ask(string text, string instructions = null, CancellationToken cancel = default(CancellationToken))
+        {
+            if (text == null) throw new ArgumentNullException("text");
+            return Task.Run(delegate { return (string)Question(text, instructions, null, cancel)["answer"]; }, cancel);
+        }
+
+        /// <summary>
+        /// The same, for several answers in one question: gives each of the parts by its name, and never only some of them. Say in instructions what
+        /// each name means. 1 to 8 names, each up to 32 of a-z, 0-9 and _ and starting with a letter; others are an ArgumentException.
+        /// </summary>
+        public Task<Dictionary<string, string>> AskParts(string text, string instructions, IEnumerable<string> parts, CancellationToken cancel = default(CancellationToken))
+        {
+            if (text == null) throw new ArgumentNullException("text"); var names = parts.ToArray();
+            if (names.Length < 1 || names.Length > 8 || names.Distinct().Count() != names.Length || names.Any(n => n == null || !PartName.IsMatch(n))) throw new ArgumentException("Parts are 1 to 8 different names of a-z, 0-9 and _");
+            return Task.Run(delegate { var got = (Dictionary<string, object>)Question(text, instructions, new Dictionary<string, object> { { "parts", names } }, cancel)["parts"]; return names.ToDictionary(n => n, n => (string)got[n]); }, cancel);
+        }
+
+        Dictionary<string, object> Question(string text, string instructions, Dictionary<string, object> more, CancellationToken cancel)
+        {
+            try
+            {
+                // First this, always: a My Apps from before questions reads only 4000 bytes, and both sides would wait for ever.
+                if (question == 0)
+                {
+                    if (!HasMyApps) throw new CloudException("This needs My Apps on this PC.", "no-store"); var now = AiSaid("ai-state", cancel, true).State;
+                    if (question == 0) throw now == AiState.OldStore ? new CloudException("Update My Apps, then try again.", "old-store") : now == AiState.NotDeclared ? new CloudException("My Apps doesn't know this app.", "not-declared") : new CloudException("My Apps did not answer. Try again.", "off");
+                }
+                if (Encoding.UTF8.GetByteCount(text) + Encoding.UTF8.GetByteCount(instructions ?? "") > question) throw new CloudException("That is too long to ask.", "question-too-big");
+                var ask = new Dictionary<string, object> { { "text", text } }; if (!string.IsNullOrEmpty(instructions)) ask["instructions"] = instructions; if (more != null) foreach (var m in more) ask[m.Key] = m.Value;
+                var said = AskAi("ai-ask", ask, cancel, 150000, true); cancel.ThrowIfCancellationRequested(); return said;
+            }
+            catch (CloudException) { LookAgain(); throw; }
+        }
+        void LookAgain() { lock (gate) lookedAt = default(DateTime); }
+
+        CloudAi AiSaid(string want, CancellationToken cancel, bool start)
+        {
+            try
+            {
+                var said = AskAi(want, null, cancel, want == "ai-allow" ? Timeout.Infinite : start ? 30000 : 10000, start); object s, l, n; var now = new CloudAi { State = AiState.Off };
+                switch (said.TryGetValue("state", out s) ? s as string : null) { case "ready": now.State = AiState.Ready; break; case "needs-allow": now.State = AiState.NeedsAllow; break; case "no-ai": now.State = AiState.NoAi; break; case "not-declared": now.State = AiState.NotDeclared; break; case "limit": now.State = AiState.Limit; break; }
+                var limits = said.TryGetValue("limits", out l) ? l as Dictionary<string, object> : null;
+                if (limits != null && limits.TryGetValue("question", out n)) now.QuestionLimit = Convert.ToInt32(n, CultureInfo.InvariantCulture); if (limits != null && limits.TryGetValue("answer", out n)) now.AnswerLimit = Convert.ToInt32(n, CultureInfo.InvariantCulture);
+                question = now.QuestionLimit; return now;
+            }
+            catch (CloudException e)
+            {
+                if (e.Code == "old-store" || e.Code == "no-store") return new CloudAi { State = AiState.OldStore };
+                if (e.Code == "unknown-app") return new CloudAi { State = AiState.NotDeclared }; // not the store's copy
+                if (e.Code != "off") o.Log(e); return new CloudAi { State = AiState.Off };
+            }
+        }
+
+        Dictionary<string, object> AskAi(string want, Dictionary<string, object> more, CancellationToken cancel, int wait, bool start)
+        {
+            var ask = new Dictionary<string, object> { { "v", 1 }, { "want", want }, { "app", o.Package } }; if (more != null) foreach (var m in more) ask[m.Key] = m.Value;
+            using (var both = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+            {
+                both.CancelAfter(wait);
+                try { return AskMyApps(ask, both.Token, true, start); }
+                catch (OperationCanceledException) { if (cancel.IsCancellationRequested) throw new OperationCanceledException(cancel); throw new CloudException("The AI took too long. Try again.", "expired"); }
+                catch (CloudException e) { if (e.Code == "not-understood" && want != "ai-ask") throw new CloudException("Update My Apps, then try again.", "old-store", e); throw; }
             }
         }
 

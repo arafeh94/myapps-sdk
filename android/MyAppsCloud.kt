@@ -1,10 +1,11 @@
 // My Apps SDK for Android: one file, for any app of the store. Copy it into the app; nothing else is needed.
 // The app needs no internet permission: everything goes through My Apps on the same phone. In the manifest it needs:
 //     <queries><package android:name="com.arafeh.myapps" /></queries>
-// Making and starting a Cloud does nothing with My Apps: only signing in and openMyApps do, so an app works for everybody without it.
+// Making and starting a Cloud does nothing with My Apps: only signing in and openMyApps do, and nothing about the AI happens before the app looks at it, so an app works for everybody without it.
 // How to use it: https://github.com/arafeh94/myapps-sdk    MIT licence
 package com.arafeh.myapps.sdk
 
+import android.content.ActivityNotFoundException
 import android.content.ContentProviderClient
 import android.content.ContentValues
 import android.content.Context
@@ -26,6 +27,7 @@ import java.io.Closeable
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -40,6 +42,28 @@ enum class CloudStatus { SignedOut, Connecting, UpToDate, Offline, Full }
 /** What My Apps or its server answered when something was refused. */
 class CloudException(message: String, val code: String? = null, cause: Throwable? = null) : IOException(message, cause)
 
+/** What the AI on the person's PC can do for this app now. */
+enum class AiState {
+    /** Not known yet: it was asked for just now. */
+    Checking,
+    Ready,
+    /** The person has to allow it once: offer "Allow", which calls [Cloud.allowAi]. */
+    NeedsAllow,
+    /** The PC can't answer now, or, when [CloudAi.offline], this phone has no connection. */
+    Off,
+    /** The PC is there, but no AI is set up on it. */
+    NoAi,
+    /** The app's release doesn't say that it uses AI. Hide the feature. */
+    NotDeclared,
+    /** Enough for today. */
+    Limit,
+    /** My Apps on this phone is missing or from before this: offer [Cloud.openMyApps]. */
+    OldStore,
+    SignedOut,
+}
+/** [onPhone]: it is this phone's My Apps that has to be told, about a new PC; otherwise the PC asks. The limits are in bytes, of the text as JSON. */
+data class CloudAi(val state: AiState, val onPhone: Boolean = false, val offline: Boolean = false, val questionLimit: Int = 64 * 1024, val answerLimit: Int = 256 * 1024)
+
 /** Everything here is called on the main thread. */
 interface CloudListener {
     /** Other devices changed these. They count as received when this returns; if it throws, they come again. */
@@ -52,6 +76,8 @@ interface CloudListener {
     /** This app was signed out, here, in My Apps or from another device. The app's own data stays. */
     fun signedOut() {}
     fun status(status: CloudStatus) {}
+    /** [Cloud.ai] is another one now. Only for an app that looked at it before. */
+    fun aiChanged(ai: CloudAi) {}
 }
 
 /**
@@ -70,6 +96,8 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
     private var turn = 0; private var started = false; private var closed = false
     private var now = CloudStatus.SignedOut
     private var line: Closeable? = null; private var listening = false; private var wanted = false
+    // About the AI. Nothing of it happens before the app looks at it. aiLine: My Apps can tell about it while it listens. aiHears: it does so now.
+    private var aiNow = CloudAi(AiState.Checking); private var aiAt = 0L; private var aiAsking = false; private var aiAgain = false; private var aiLine = false; private var aiHears = false; private var aiSoon = 0L
 
     init {
         val s = HashMap<String, String>()
@@ -155,7 +183,7 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
     fun signedIn(result: Intent?) {
         synchronized(gate) {
             signedIn = true; name = result?.getStringExtra("name"); email = result?.getStringExtra("email")
-            startAgain(); turn++; db.delete("outbox", null, null); write()
+            startAgain(); turn++; db.delete("outbox", null, null); write(); aiNow = CloudAi(AiState.Checking); aiAt = 0
         }
         hangUp(); say(CloudStatus.Connecting); wake.release()
     }
@@ -173,12 +201,13 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
     }
 
     private fun forget(t: Int) {
-        synchronized(gate) {
+        val told = synchronized(gate) {
             if (!signedIn || t != turn) return
             signedIn = false; name = null; email = null; startAgain(); fresh = false; turn++; db.delete("outbox", null, null); write()
+            val looked = aiAt != 0L; aiNow = CloudAi(AiState.Checking); aiAt = 0; looked
         }
         hangUp(); say(CloudStatus.SignedOut)
-        main.post { listener.signedOut() }
+        main.post { listener.signedOut(); if (told) listener.aiChanged(CloudAi(AiState.SignedOut)) }
     }
 
     // ---------------- sending and receiving ----------------
@@ -308,16 +337,17 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
             if (on) {
                 if (again) wake.release() // something may have changed while nobody listened
                 try {
-                    val a = door.ask("GET /v1/listen", null)
+                    val tells = synchronized(gate) { aiLine }
+                    val a = door.ask(if (tells) "GET /v1/listen?ai=1" else "GET /v1/listen", null)
                     if (a.status != 200) a.body.close()
                     else {
-                        val keep = synchronized(gate) { line = a.body; wanted && signedIn && !closed }
-                        try { if (keep) a.body.bufferedReader().forEachLine { if (it == "event: ready" || it == "event: changed" || it == "event: signed-out") { wait = 1000; wake.release() } }
+                        val keep = synchronized(gate) { line = a.body; wanted && signedIn && !closed && tells == aiLine }
+                        try { if (keep) a.body.bufferedReader().forEachLine { if (it == "event: ready" || it == "event: changed" || it == "event: signed-out") { wait = 1000; wake.release() } else if (it == "event: ai") { synchronized(gate) { aiHears = true }; lookAi() } }
                         } finally { closeQuietly(a.body) } // also when the line broke
                     }
                     if (a.status == 401) wake.release()
                 } catch (e: Exception) { if (synchronized(gate) { wanted && !closed }) log(e) } // otherwise it was hung up here
-                synchronized(gate) { line = null }
+                synchronized(gate) { line = null; aiHears = false }
                 again = true
             }
             var slept = 0L; val rest = if (on) wait + Random.nextLong(500) else 500
@@ -328,6 +358,113 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
     private fun hangUp() = closeQuietly(synchronized(gate) { line })
     /** Closing can wait for a read that is going on, so never on the caller's thread. */
     private fun closeQuietly(c: Closeable?) { if (c != null) thread(isDaemon = true) { try { c.close() } catch (_: IOException) { } } }
+
+    // ---------------- the AI on the person's PC
+
+    /**
+     * What the AI can do for this app now, as far as this phone knows. Reading it is instant and it can be read for every key that is pressed: when
+     * it is old it is asked for again in the background, and [CloudListener.aiChanged] tells what is new. While [live], changes come by themselves.
+     * It was true a moment ago: only a question finds out whether the PC is really there.
+     */
+    val ai: CloudAi get() {
+        val (now, old) = synchronized(gate) {
+            if (!signedIn) return CloudAi(AiState.SignedOut)
+            val now = System.nanoTime(); aiNow to (aiAt == 0L || (now - aiAt) / 1_000_000 > if (now < aiSoon) 3000 else if (aiHears) 5 * 60_000 else 30_000)
+        }
+        if (old) lookAi(); return now
+    }
+
+    /** One look at a time; whoever wants one meanwhile gets another after it. */
+    private fun lookAi() {
+        synchronized(gate) { if (closed || !signedIn) return; if (aiAsking) { aiAgain = true; return }; aiAsking = true }
+        thread(name = "My Apps AI", isDaemon = true) {
+            while (true) {
+                val t = synchronized(gate) { aiAgain = false; turn }; learnAi(aiFrom("ai-state"), t)
+                synchronized(gate) { if (!aiAgain || closed || !signedIn) { aiAsking = false; return@thread } }
+            }
+        }
+    }
+    private fun aiFrom(method: String): CloudAi = try {
+        val a = door.ai(method, null, null)
+        CloudAi(when (a.state) { "ready" -> AiState.Ready; "needs-allow" -> AiState.NeedsAllow; "no-ai" -> AiState.NoAi; "not-declared" -> AiState.NotDeclared; "limit" -> AiState.Limit; "signed-out" -> AiState.SignedOut; else -> AiState.Off },
+            a.state == "needs-allow" && a.where == "phone", a.offline, if (a.question > 0) a.question else 64 * 1024, if (a.answer > 0) a.answer else 256 * 1024)
+    } catch (e: IOException) { val code = (e as? CloudException)?.code; if (code == "old-store" || code == "no-store") CloudAi(AiState.OldStore) else { log(e); CloudAi(AiState.Off, offline = true) } }
+    private fun learnAi(now: CloudAi, t: Int) {
+        var plain: Closeable? = null
+        synchronized(gate) {
+            if (t != turn || !signedIn) return
+            aiAt = System.nanoTime(); val same = now == aiNow; aiNow = now
+            if (!aiLine && now.state != AiState.OldStore) { aiLine = true; plain = line } // the line that is open now would not tell
+            if (same) return@synchronized
+            main.post { if (synchronized(gate) { t == turn }) listener.aiChanged(now) }
+        }
+        closeQuietly(plain); if (now.state == AiState.SignedOut) wake.release() // the next answer about sync says it properly
+    }
+
+    /** After the person pressed "Allow" in this app. My Apps asks them, on their PC, or here when the PC is new to this phone. [done] gets the state of now, on the main thread; what they answer comes to [CloudListener.aiChanged]. */
+    fun allowAi(done: (CloudAi) -> Unit = {}) {
+        val t = synchronized(gate) { aiSoon = System.nanoTime() + 120_000_000_000; if (signedIn) turn else -1 }
+        thread(name = "My Apps AI", isDaemon = true) {
+            val now = if (t < 0) CloudAi(AiState.SignedOut) else aiFrom("ai-allow").also { learnAi(it, t) }
+            main.post {
+                if (now.onPhone) try { app.startActivity(Intent(AI_ALLOW).setPackage(MY_APPS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: ActivityNotFoundException) { log(e) }
+                done(now)
+            }
+        }
+    }
+
+    /**
+     * Asks the AI on the person's PC. It only answers: it runs nothing and opens no files. Returns at once; one of the two is called later, on the main
+     * thread, and neither after [Question.cancel]. [text] is what it is about, which may be somebody else's words; what the app wants done with it goes
+     * in [instructions], never into the text. [failed] gets a [CloudException] with a code: off, needs-allow, limit, expired, offline, ...
+     */
+    fun ask(text: String, instructions: String? = null, failed: (CloudException) -> Unit = {}, answered: (String) -> Unit) = question(text, instructions, null, failed) { answered(it.getString("answer")) }
+
+    /**
+     * The same, for several answers in one question: [answered] gets each of the [parts] by its name, and never only some of them. Say in
+     * [instructions] what each name means. 1 to 8 names, each up to 32 of a-z, 0-9 and _ and starting with a letter; others are an IllegalArgumentException.
+     */
+    fun askParts(text: String, instructions: String, parts: List<String>, failed: (CloudException) -> Unit = {}, answered: (Map<String, String>) -> Unit): Question {
+        require(parts.size in 1..8 && parts.toSet().size == parts.size && parts.all(partName::matches)) { "Parts are 1 to 8 different names of a-z, 0-9 and _" }
+        val names = parts.toList(); return question(text, instructions, names, failed) { said -> val got = said.getJSONObject("parts"); answered(names.associateWith { got.getString(it) }) }
+    }
+
+    private fun question(text: String, instructions: String?, parts: List<String>?, failed: (CloudException) -> Unit, answered: (JSONObject) -> Unit): Question {
+        val q = Question(door)
+        thread(name = "My Apps question", isDaemon = true) {
+            var answer: JSONObject? = null; var problem: CloudException? = null
+            try { if (!isSignedIn) throw CloudException("Sign in first.", "signed-out"); answer = q.run(text, instructions, parts)
+            } catch (e: IOException) { problem = e as? CloudException ?: CloudException("My Apps was stopped.", "offline", e) }
+            if (problem?.code in setOf("off", "no-ai", "needs-allow", "not-declared", "limit", "signed-out", "old-store")) lookAi() // it isn't what this phone thought
+            main.post { if (q.end()) { val a = answer; if (a != null) answered(a) else failed(problem!!) } }
+        }
+        return q
+    }
+
+    /** One question to the AI. */
+    class Question internal constructor(private val door: Door) {
+        private val id = UUID.randomUUID().toString().replace("-", "")
+        private var over = false; private var pipe: InputStream? = null
+
+        /** Stops it, also on the PC. Nothing is called any more when this is done on the main thread. From any thread, as often as you like. */
+        fun cancel() {
+            if (!end()) return
+            thread(name = "My Apps cancel", isDaemon = true) {
+                try { door.ai("ai-cancel", id, null) } catch (_: IOException) { /* closing says it too */ }
+                try { synchronized(this) { pipe }?.close() } catch (_: IOException) { }
+            }
+        }
+        /** False when it had ended already. */
+        internal fun end() = synchronized(this) { !over.also { over = true } }
+        internal fun run(text: String, instructions: String?, parts: List<String>?): JSONObject {
+            val stopped = CloudException("It was stopped.", "cancelled"); if (synchronized(this) { over }) throw stopped
+            val body = JSONObject().put("v", 1).put("text", text); if (!instructions.isNullOrEmpty()) body.put("instructions", instructions); if (parts != null) body.put("parts", JSONArray(parts))
+            val from = door.ai("ai-ask", id, body.toString()).body ?: throw CloudException("My Apps did not answer.", "failed")
+            val said = from.use { if (synchronized(this) { pipe = from; over }) throw stopped; it.readBytes() }.toString(Charsets.UTF_8) // closed before it was all here, it stops there too
+            val j = try { JSONObject(said) } catch (_: JSONException) { throw CloudException("My Apps was stopped.", "offline") } // without the text: that is nobody's business
+            return if (j.has(if (parts == null) "answer" else "parts")) j else throw CloudException(j.optString("message").ifEmpty { "The AI did not answer. Try again." }, j.optString("error").ifEmpty { "failed" })
+        }
+    }
 
     /** With a [turn], what the answer says about the limit counts when it is still the same one. */
     private fun ask(what: String, body: JSONObject?, t: Int = -1): JSONObject {
@@ -369,7 +506,13 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
     }
 
     /** How questions reach the server. A status of 0 means that it can't be reached; [Answer.most] is how many bytes may be asked at once, 0 when nobody said. */
-    interface Door { fun ask(what: String, body: String?): Answer }
+    interface Door {
+        fun ask(what: String, body: String?): Answer
+        /** The AI: ai-state, ai-allow, ai-ask with an [id] and a [body], and ai-cancel with its id. ai-ask answers at once, and [AiAnswer.body] ends when the AI has answered. */
+        fun ai(method: String, id: String?, body: String?): AiAnswer = throw CloudException("Update My Apps, then try again.", "old-store")
+    }
+    /** [question] and [answer] are the limits, 0 when nobody said. */
+    class AiAnswer(val state: String? = null, val where: String? = null, val question: Int = 0, val answer: Int = 0, val offline: Boolean = false, val body: InputStream? = null)
     class Answer(val status: Int, val date: Long, val body: InputStream, val most: Int = 0)
 
     companion object {
@@ -379,18 +522,25 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
         const val MAX_ITEM = 512 * 1024
         internal const val AUTHORITY = "com.arafeh.myapps.cloud"
         private const val SIGN_IN = "com.arafeh.myapps.SIGN_IN"
+        private const val AI_ALLOW = "com.arafeh.myapps.AI_ALLOW"
         private const val NEVER = 9007199254740991
         // Bytes count double, so a batch has at most a million of them, and in JSON none takes more than six: always under the 8 MB that every
         // My Apps and server take. Something bigger goes alone, where 25 MB are allowed.
         private const val BATCH = 200
         private const val BATCH_BYTES = 2 * 1024 * 1024
+        private val partName = Regex("[a-z][a-z0-9_]{0,31}")
         private val goodId = Regex("[A-Za-z0-9_.:-]{1,100}")
     }
 }
 
 /** My Apps on this phone. It checks who asks, adds the key and passes the question on; bodies go through pipes. */
 private class MyAppsDoor(private val app: Context) : Cloud.Door {
-    override fun ask(what: String, body: String?): Cloud.Answer {
+    override fun ask(what: String, body: String?) = call("ask", what, body) { said, from -> Cloud.Answer(said.getInt("status"), said.getLong("date"), from ?: ByteArrayInputStream(ByteArray(0)), said.getInt("most")) }
+    override fun ai(method: String, id: String?, body: String?) = try {
+        call(method, id, body) { said, from -> Cloud.AiAnswer(said.getString("state"), said.getString("where"), said.getInt("question"), said.getInt("answer"), said.getBoolean("offline"), from) }
+    } catch (e: IllegalArgumentException) { throw CloudException("Update My Apps, then try again.", "old-store", e) } // it doesn't know the word
+
+    private fun <T> call(method: String, what: String?, body: String?, read: (Bundle, InputStream?) -> T): T {
         // Another app could have taken the name while My Apps isn't here.
         if (app.packageManager.checkSignatures(app.packageName, Cloud.MY_APPS) != PackageManager.SIGNATURE_MATCH) throw CloudException("My Apps is not on this phone.", "no-store")
         // Unstable: when My Apps is updated or stopped, Android would otherwise stop this app with it.
@@ -403,11 +553,11 @@ private class MyAppsDoor(private val app: Context) : Cloud.Door {
                 give = read; extras.putParcelable("body", read)
                 thread(name = "My Apps question", isDaemon = true) { try { ParcelFileDescriptor.AutoCloseOutputStream(write).use { it.write(body.toByteArray()) } } catch (_: IOException) { /* My Apps stopped reading, and its answer says why */ } }
             }
-            val said = client.call("ask", what, extras) ?: throw CloudException("My Apps did not answer.", "offline")
+            val said = client.call(method, what, extras) ?: throw CloudException("My Apps did not answer.", "offline")
             @Suppress("DEPRECATION") val pipe = said.getParcelable<ParcelFileDescriptor>("body")
             // My Apps is held until the answer is closed. Without that Android takes it for unused and cuts its connections, also the one that listens.
             held = pipe != null
-            return Cloud.Answer(said.getInt("status"), said.getLong("date"), if (pipe == null) ByteArrayInputStream(ByteArray(0)) else Whole(pipe) { @Suppress("DEPRECATION") client.release() }, said.getInt("most"))
+            return read(said, if (pipe == null) null else Whole(pipe) { @Suppress("DEPRECATION") client.release() })
         } catch (e: RemoteException) { throw CloudException("My Apps was stopped.", "offline", e)
         } catch (e: SecurityException) { throw CloudException("My Apps doesn't know this app.", "not-allowed", e)
         } finally { give?.close(); @Suppress("DEPRECATION") if (!held) client.release() }

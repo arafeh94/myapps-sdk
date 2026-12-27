@@ -28,7 +28,8 @@ cloud.Delete("pin-42");
 - My Apps gives a key only to the copy of the app that it knows from the store, at its installed place. So the app must be in the store.
 - An app in a Windows package (MSIX) can come from anywhere: the store's entry names its package family, and My Apps 1.4 or later asks Windows whether the
   program is from that package. `Folder` can be the package's `LocalState`.
-- The constructor, `Start` and `Save` never look for My Apps or start it. Only `HasMyApps`, `SignIn` and `OpenMyApps` do.
+- The constructor, `Start` and `Save` never look for My Apps or start it. Only `HasMyApps`, `SignIn`, `OpenMyApps` and what asks the AI do.
+- `GetAi`, `AllowAi`, `Ask` and `AskParts` ask the AI on this PC: see the first page.
 - `OpenMyApps` opens the person's account in My Apps.
 - The server must know the app too: its name goes in `cloud/apps.json` of [myapps](https://github.com/arafeh94/myapps).
 - A small app that uses it is in `example/`.

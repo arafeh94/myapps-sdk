@@ -30,6 +30,38 @@ fits everywhere, 512 KB. All of an app's items together can be 100 MB for a pers
 
 Android gives at most 2 MB of a database row at once, so an app that keeps big items in SQLite must read them in pieces, or keep them in files.
 
+## Asking the AI
+
+The AI on the person's own PC answers, through My Apps and Relay. It only answers: it runs nothing and opens no files. The app's entry in the store needs
+`"ai": ["ask"]`, and the person allows each app once. On Android the app must be signed in; what it asks is locked on the phone so that only the PC can read it.
+On Windows no account is needed. Neither the SDK nor My Apps logs or keeps questions and answers.
+
+```kotlin
+val now = cloud.ai                                 // instant, for showing the button; CloudListener.aiChanged tells what is new
+if (now.state == AiState.NeedsAllow) cloud.allowAi()  // from an "Allow" button: My Apps asks the person
+val asked = cloud.ask(message, "Write a short, friendly reply.", failed = { say(it.message) }) { reply -> show(reply) }
+asked.cancel()                                     // stops the PC too, and nothing is shown any more
+cloud.askParts(message, "Reply in two ways: formal is polite, casual is for friends.", listOf("formal", "casual")) { show(it["formal"], it["casual"]) }
+```
+
+```csharp
+var now = await cloud.GetAi();                     // cheap, for showing the button; never starts My Apps
+if (now.State == AiState.NeedsAllow) now = await cloud.AllowAi();   // from an "Allow" button
+try { var reply = await cloud.Ask(message, "Write a short, friendly reply.", stop.Token); if (!stop.IsCancellationRequested) Show(reply); }
+catch (CloudException e) { Say(e.Message); } catch (OperationCanceledException) { }
+var two = await cloud.AskParts(message, "Reply in two ways: formal is polite, casual is for friends.", new[] { "formal", "casual" }, stop.Token);
+```
+
+- Put what the app wants in the instructions and never in the text: the text may be somebody else's words, and they could try to give the AI orders. Treat the answer as text too.
+- The states: `Ready`; `NeedsAllow` (offer Allow); `Off` ("Your PC is off", or no connection when `offline` on Android); `NoAi` ("Set up AI on your PC");
+  `Limit` (enough for today); `NotDeclared` (hide the feature); `OldStore` (offer `openMyApps`); on Android also `SignedOut` and `Checking`, for a moment at the start.
+- The errors have the same words as codes (`off`, `no-ai`, `needs-allow`, `limit` ...), and `expired`, `failed`, `question-too-big`, `answer-too-big`, `too-many`, `offline`. The message can be shown.
+- Android: everything returns at once and calls back on the main thread, and after `cancel` there nothing is called. While `live`, a new state comes by itself; otherwise reading `ai`
+  looks again when it is older than half a minute.
+- Windows: cancelling ends the task as cancelled, but a task can have ended just before the `await` goes on. So look at the token once more, as above.
+- Windows says `Off` also when My Apps isn't running. `Ask` and `AllowAi` start it, so leave the button there.
+- In parts, all of them come or it is `failed`. 1 to 8 names, each like `[a-z][a-z0-9_]{0,31}`.
+
 ## Versions
 
 Each platform has its own tags, such as `windows-v1.0`. An app stays on the version it copied until someone updates it.
