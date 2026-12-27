@@ -6,14 +6,16 @@ themselves; nothing asks every minute.
 | Platform | Where | State |
 |---|---|---|
 | Windows | [`windows/`](windows/) | One file to copy into the app |
-| Android | - | Not built yet |
+| Android | [`android/`](android/) | One file to copy into the app; its first lines say what the manifest needs |
 
-The server is part of [My Apps](https://github.com/arafeh94/myapps). **It is not live yet**, so signing in does not work for now.
+The server is part of [My Apps](https://github.com/arafeh94/myapps).
 
 ## Signing in
 
 Only My Apps itself signs in with Google. An app asks My Apps on the same device, which asks the person once ("Let ClipVault use your
-account?") and gives the app a key that reaches only that app's data. So signing in needs My Apps on the device; syncing afterwards does not.
+account?") and gives the app a key that reaches only that app's data. On Windows, signing in needs My Apps on the PC and
+syncing afterwards does not. On Android everything goes through My Apps on the phone: the app never sees its key and needs no internet
+permission, but it has to be signed with the store's key.
 
 ## Versions
 
