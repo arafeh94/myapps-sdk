@@ -15,7 +15,7 @@ The server is part of [My Apps](https://github.com/arafeh94/myapps).
 Only My Apps itself signs in with Google. An app asks My Apps on the same device, which asks the person once ("Let ClipVault use your
 account?") and gives the app a key that reaches only that app's data. On Windows, signing in needs My Apps on the PC and
 syncing afterwards does not. On Android everything goes through My Apps on the phone: the app never sees its key and needs no internet
-permission, but it has to be signed with the store's key.
+permission (only files do), but it has to be signed with the store's key.
 
 An app works for everybody without My Apps and without an account: the SDK does nothing with My Apps until the app asks it to sign in or to
 open it.
@@ -62,6 +62,25 @@ var two = await cloud.AskParts(message, "Reply in two ways: formal is polite, ca
 - Windows: cancelling ends the task as cancelled, but a task can have ended just before the `await` goes on. So look at the token once more, as above.
 - Windows says `Off` also when My Apps isn't running. `Ask` and `AllowAi` start it, so leave the button there.
 - In parts, all of them come or it is `failed`. 1 to 8 names, each like `[a-z][a-z0-9_]{0,31}`.
+
+## Files for the other devices
+
+A private place for bigger files, such as videos, for 7 days at most. Only the same person in the same app reaches them. The app makes an id, sends the file, and
+puts the id into an item that it syncs; another device reads it there and gets the file. How much an app may keep is decided by the server, and is nothing at first.
+
+```kotlin
+val id = cloud.files.newId()                       // needs android.permission.INTERNET in the manifest: the bytes don't go through My Apps
+val going = cloud.files.upload(id, CloudSource.of(file), "video/mp4", failed = { say(it.code) }) { sent -> cloud.save(item, textWith(id, sent.until)) }
+going.cancel()                                     // the same call again goes on where it was
+cloud.files.download(id, File(folder, "video.mp4"), progress = { got, all -> show(got, all) }) { file -> play(file) }
+```
+
+```csharp
+var id = Cloud.NewFileId(); var sent = await cloud.Upload(id, path, "video/mp4", 7, (n, all) => Show(n, all), stop.Token);
+await cloud.Download(id, target, (n, all) => Show(n, all), stop.Token);
+```
+
+After a break it goes on by itself. All calls, codes and limits: [`docs/files.md`](https://github.com/arafeh94/myapps/blob/main/docs/files.md) in the My Apps project.
 
 ## Versions
 

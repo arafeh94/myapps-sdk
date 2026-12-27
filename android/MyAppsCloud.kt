@@ -1,5 +1,5 @@
 // My Apps SDK for Android: one file, for any app of the store. Copy it into the app; nothing else is needed.
-// The app needs no internet permission: everything goes through My Apps on the same phone. In the manifest it needs:
+// The app needs no internet permission: everything goes through My Apps on the same phone. Only Cloud.files needs it, for the bytes. In the manifest it needs:
 //     <queries><package android:name="com.arafeh.myapps" /></queries>
 // Making and starting a Cloud does nothing with My Apps: only signing in and openMyApps do, and nothing about the AI happens before the app looks at it, so an app works for everybody without it.
 // How to use it: https://github.com/arafeh94/myapps-sdk    MIT licence
@@ -13,20 +13,26 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.net.Network
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.RemoteException
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.Closeable
+import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
@@ -63,6 +69,50 @@ enum class AiState {
 }
 /** [onPhone]: it is this phone's My Apps that has to be told, about a new PC; otherwise the PC asks. The limits are in bytes, of the text as JSON. */
 data class CloudAi(val state: AiState, val onPhone: Boolean = false, val offline: Boolean = false, val questionLimit: Int = 64 * 1024, val answerLimit: Int = 256 * 1024)
+
+/** A file that this app keeps for this person. [received]: how much has arrived. [until]: when it goes, in milliseconds since 1970. [removed]: files that made room for this one. */
+class CloudFile(val id: String, val size: Long, val type: String, val received: Long, val done: Boolean, val until: Long, val removed: List<String> = emptyList())
+/** In bytes. [biggest] is the most that one file may have. */
+class CloudSpace(val used: Long, val limit: Long, val biggest: Long, val files: List<CloudFile>)
+/** What is sent: [open] gives it from a place on, again after every break. It has to stay the same until it was sent. */
+class CloudSource(val size: Long, internal val length: () -> Long = { size }, internal val open: (from: Long) -> InputStream) {
+    companion object {
+        /** Throws an IOException when it can't be read. */
+        fun of(file: File) = CloudSource(if (file.isFile) file.length() else throw IOException("No such file"), file::length) { from -> at(FileInputStream(file), from) }
+        fun of(context: Context, uri: Uri): CloudSource {
+            val from = context.applicationContext.contentResolver
+            fun open() = from.openFileDescriptor(uri, "r") ?: throw IOException("Can't open it")
+            fun length() = open().use { it.statSize.also { n -> if (n < 0) throw IOException("It doesn't say how big it is") } }
+            return CloudSource(length(), ::length) { at -> at(ParcelFileDescriptor.AutoCloseInputStream(open()), at) }
+        }
+        private fun at(s: FileInputStream, from: Long): InputStream = try { s.channel.position(from); s } catch (e: IOException) { s.close(); throw e }
+    }
+}
+/** A file on its way. */
+class CloudTransfer internal constructor(internal val network: Network?) {
+    private val main = Handler(Looper.getMainLooper()); private val stop = CountDownLatch(1); private var line: HttpURLConnection? = null; private var told = 0L
+    internal val ended = CountDownLatch(1); @Volatile internal var over = false; internal var tries = 0
+
+    /** Nothing is called any more when this is done on the main thread. What has arrived stays. From any thread, as often as you like. */
+    fun cancel() { if (!end()) return; stop.countDown(); val c = synchronized(this) { line }; if (c != null) thread(isDaemon = true) { c.disconnect() } }
+    /** False when it had ended already. */
+    internal fun end() = synchronized(this) { !over.also { over = true } }
+    internal fun check() { if (stop.count == 0L) throw CloudException("It was stopped.", "cancelled") }
+    internal fun on(c: HttpURLConnection?) { synchronized(this) { line = c }; check() }
+    internal fun moved(now: Long, all: Long, progress: (Long, Long) -> Unit) {
+        val at = System.nanoTime(); if (told != 0L && at - told < 250_000_000 && now < all) return
+        told = at; main.post { if (!over) progress(now, all) }
+    }
+    /** Waits before the next try, or throws what no other try will change. */
+    internal fun rest(e: IOException) {
+        check(); val code = (e as? CloudException)?.code
+        if (code == "too-many") { stop.await(5000, TimeUnit.MILLISECONDS); return check() } // its turn comes
+        if (code !in setOf(null, "offline", "ticket", "offset", "busy", "slow-down")) throw e
+        if (++tries > 7) throw CloudException("Can't reach My Apps.", "offline", e)
+        stop.await(minOf(16_000L, 250L shl tries) + Random.nextLong(300), TimeUnit.MILLISECONDS); check()
+    }
+    internal fun <T> trying(what: () -> T): T { while (true) try { check(); return what() } catch (e: IOException) { rest(e) } }
+}
 
 /** Everything here is called on the main thread. */
 interface CloudListener {
@@ -466,6 +516,144 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
         }
     }
 
+    // ---------------- files with an end date
+
+    /** Files for this person's other devices, each for up to 7 days. Needs android.permission.INTERNET: the bytes go straight to the server, only the tickets come through My Apps. */
+    val files = Files()
+
+    /**
+     * Everything here returns at once, and calls back on the main thread, but nothing after [CloudTransfer.cancel] was called there. After a break it goes on by itself, and
+     * gives up with `offline` when nothing moved for about a minute; the same call again goes on where it was. Codes: docs/files.md of My Apps, section 1.
+     */
+    inner class Files internal constructor() {
+        /** Only a test changes it: this PC, also as the emulator sees it, may do without HTTPS. */
+        @Volatile var server = PAGE
+            set(at) { require(at.startsWith("https://") || localServer.matches(at)) { "Only HTTPS" }; field = at.trimEnd('/') }
+        private val going = HashMap<String, CloudTransfer>()
+
+        /** For a new file. Keep it: starting again with the same id and the same file goes on with it. */
+        fun newId(): String = UUID.randomUUID().toString().replace("-", "")
+
+        /** [network]: only over this one, for example the Wi-Fi that a job was given. [progress]: how much is there, of how much; at most four times a second. */
+        fun upload(id: String, from: CloudSource, type: String, days: Int = 7, network: Network? = null, progress: (Long, Long) -> Unit = { _, _ -> }, failed: (CloudException) -> Unit = {}, done: (CloudFile) -> Unit): CloudTransfer =
+            transfer(id, network, failed, done) { t ->
+                var said = t.trying { say("POST /v1/files", JSONObject().put("id", id).put("size", from.size).put("type", type).put("days", days)) }
+                val removed = said.optJSONArray("removed")?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList()
+                var f = fileOf(said.getJSONObject("file"), removed)
+                while (!f.done) {
+                    t.moved(f.received, f.size, progress)
+                    val before = f
+                    try { f = fileOf(send(t, before, said.getString("ticket"), said.getInt("part"), from, progress), removed); if (f.received > before.received) t.tries = 0
+                    } catch (e: IOException) {
+                        t.rest(e); said = t.trying { say("POST /v1/files/$id/put", JSONObject()) }; f = fileOf(said.getJSONObject("file"), removed)
+                        if (f.received > before.received) t.tries = 0
+                    }
+                }
+                f
+            }
+
+        /** Written next to [to] first, as `<name>.<id>.part`, and [to] is replaced when all of it is here. After a cancel that part stays, for the next time. */
+        fun download(id: String, to: File, network: Network? = null, progress: (Long, Long) -> Unit = { _, _ -> }, failed: (CloudException) -> Unit = {}, done: (File) -> Unit): CloudTransfer =
+            transfer(id, network, failed, done) { t ->
+                val part = File(to.absoluteFile.parentFile, "${to.name}.$id.part")
+                while (true) {
+                    val said = t.trying { say("POST /v1/files/$id/get", JSONObject()) }; val size = said.getJSONObject("file").getLong("size")
+                    if (part.length() > size) part.delete()
+                    if (part.length() == size) break
+                    val before = part.length()
+                    try { receive(t, id, said.getString("ticket"), part, size, progress) } catch (e: IOException) { if (part.length() > before) t.tries = 0; t.rest(e) }
+                }
+                if (!part.renameTo(to) && !(to.delete() && part.renameTo(to))) throw CloudException("Can't write ${to.name}.", "disk")
+                to
+            }
+
+        /** Also stops it when it is going up or coming down here. One that is gone counts as deleted. */
+        fun delete(id: String, failed: (CloudException) -> Unit = {}, done: () -> Unit = {}) {
+            require(fileId.matches(id)) { "An id has 32 hex digits" }; synchronized(going) { going[id] }?.cancel()
+            later(CloudTransfer(null), failed, { done() }) { t -> t.trying { say("POST /v1/files/$id/delete", JSONObject()) } }
+        }
+
+        /** How much this app may keep for this person, and what is there, the newest first. */
+        fun space(failed: (CloudException) -> Unit = {}, done: (CloudSpace) -> Unit) = later(CloudTransfer(null), failed, done) { t ->
+            val s = t.trying { say("GET /v1/files", null) }; val list = s.getJSONArray("files"); CloudSpace(s.getLong("used"), s.getLong("limit"), s.getLong("biggest"), List(list.length()) { fileOf(list.getJSONObject(it)) })
+        }
+
+        private fun <T> transfer(id: String, network: Network?, failed: (CloudException) -> Unit, done: (T) -> Unit, work: (CloudTransfer) -> T): CloudTransfer {
+            require(fileId.matches(id)) { "An id has 32 hex digits" }
+            val t = CloudTransfer(network)
+            later(t, failed, done, { synchronized(going) { if (going[id] === t) going.remove(id) } }) {
+                val before = synchronized(going) { going[id]?.also { if (!it.over) throw CloudException("This file is on its way already.", "going") } }
+                before?.ended?.await(60, TimeUnit.SECONDS) // it was cancelled, and still writes its last bytes
+                synchronized(going) { if (going[id].let { it != null && it !== before }) throw CloudException("This file is on its way already.", "going"); going[id] = t }
+                work(t)
+            }
+            return t
+        }
+        private fun <T> later(t: CloudTransfer, failed: (CloudException) -> Unit, done: (T) -> Unit, after: () -> Unit = {}, work: (CloudTransfer) -> T) {
+            thread(name = "My Apps file", isDaemon = true) {
+                var said: T? = null; var problem: CloudException? = null
+                try {
+                    if (!isSignedIn) throw CloudException("Sign in first.", "signed-out")
+                    if (app.checkPermission("android.permission.INTERNET", Process.myPid(), Process.myUid()) != PackageManager.PERMISSION_GRANTED) throw CloudException("The app has no internet permission.", "no-internet-permission")
+                    said = work(t)
+                } catch (e: IOException) { problem = e as? CloudException ?: CloudException("Can't reach My Apps.", "offline", e)
+                } catch (e: JSONException) { problem = CloudException("My Apps answered something else.", "offline", e)
+                } catch (e: SecurityException) { problem = CloudException("Can't read or write that file.", "disk", e) }
+                catch (e: RuntimeException) { if (!t.over) throw e } // a line that was cut while it was used can end like this
+                after(); t.ended.countDown()
+                if (problem?.code == "signed-out") wake.release() // the next answer about sync says it properly
+                main.post { if (t.end()) { val p = problem; @Suppress("UNCHECKED_CAST") if (p != null) failed(p) else done(said as T) } }
+            }
+        }
+        private fun say(what: String, body: JSONObject?) = try { ask(what, body) } catch (e: IllegalArgumentException) { throw CloudException("Update My Apps, then try again.", "old-store", e) } // it doesn't pass this on
+
+        private fun fileOf(j: JSONObject, removed: List<String> = emptyList()) = CloudFile(j.getString("id"), j.getLong("size"), j.getString("type"), j.getLong("received"), j.getBoolean("done"), j.getLong("until"), removed)
+        private fun line(t: CloudTransfer, id: String, ticket: String): HttpURLConnection {
+            val at = URL("$server/v1/files/$id/data"); val c = (t.network?.openConnection(at) ?: at.openConnection()) as HttpURLConnection
+            c.instanceFollowRedirects = false; c.useCaches = false; c.connectTimeout = 15_000; c.readTimeout = 60_000; c.setRequestProperty("authorization", "Bearer $ticket"); c.setRequestProperty("accept-encoding", "identity"); t.on(c); return c
+        }
+        private fun refused(c: HttpURLConnection): IOException {
+            val j = try { JSONObject(c.errorStream?.use { it.readBytes() }?.toString(Charsets.UTF_8).orEmpty()) } catch (_: JSONException) { JSONObject() }
+            return CloudException(j.optString("error").ifEmpty { "My Apps answered ${c.responseCode}" }, j.optString("code").ifEmpty { null })
+        }
+
+        private fun send(t: CloudTransfer, f: CloudFile, ticket: String, most: Int, from: CloudSource, progress: (Long, Long) -> Unit): JSONObject {
+            val length = minOf(most.toLong(), f.size - f.received); val c = line(t, f.id, ticket)
+            try {
+                here { from.open(f.received) }.use { data ->
+                    c.requestMethod = "PUT"; c.doOutput = true; c.setFixedLengthStreamingMode(length); c.setRequestProperty("upload-offset", "${f.received}"); c.setRequestProperty("content-type", "application/octet-stream")
+                    val b = ByteArray(PIECE); var sent = 0L; val out = c.outputStream
+                    while (sent < length) {
+                        val n = here { data.read(b, 0, minOf(b.size.toLong(), length - sent).toInt()) }; if (n < 0) throw CloudException("The file changed while it was sent.", "changed")
+                        t.check(); out.write(b, 0, n); sent += n; t.moved(f.received + sent, f.size, progress)
+                    }
+                    if (here { from.length() } != f.size) throw CloudException("The file changed while it was sent.", "changed"); out.close()
+                }
+                if (c.responseCode != 200) throw refused(c)
+                return JSONObject(c.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)).getJSONObject("file")
+            } finally { t.on(null); c.disconnect() }
+        }
+        private fun receive(t: CloudTransfer, id: String, ticket: String, part: File, size: Long, progress: (Long, Long) -> Unit) {
+            var at = part.length(); val c = line(t, id, ticket)
+            try {
+                if (at > 0) c.setRequestProperty("range", "bytes=$at-")
+                val status = c.responseCode; if (status >= 400) throw refused(c)
+                if (status != (if (at > 0) 206 else 200) || (at > 0 && c.getHeaderField("content-range") != "bytes $at-${size - 1}/$size")) throw IOException("Another part came")
+                c.inputStream.use { data ->
+                    val out = here { FileOutputStream(part, true) }
+                    try {
+                        val b = ByteArray(PIECE); t.moved(at, size, progress)
+                        while (true) { val n = data.read(b); if (n < 0) break; t.check(); if (at + n > size) throw IOException("Too much came"); here { out.write(b, 0, n) }; at += n; t.moved(at, size, progress) }
+                        here { out.fd.sync() }
+                    } finally { out.close() }
+                }
+                if (at != size) throw IOException("Not all of it came")
+            } finally { t.on(null); c.disconnect() }
+        }
+        /** What goes wrong in here is this phone's, not the line's: trying again doesn't help. */
+        private fun <T> here(what: () -> T): T = try { what() } catch (e: IOException) { throw CloudException("Can't read or write that file.", "disk", e) }
+    }
+
     /** With a [turn], what the answer says about the limit counts when it is still the same one. */
     private fun ask(what: String, body: JSONObject?, t: Int = -1): JSONObject {
         val a = door.ask(what, body?.toString())
@@ -530,6 +718,9 @@ class Cloud(context: Context, private val listener: CloudListener, database: Str
         private const val BATCH_BYTES = 2 * 1024 * 1024
         private val partName = Regex("[a-z][a-z0-9_]{0,31}")
         private val goodId = Regex("[A-Za-z0-9_.:-]{1,100}")
+        private val fileId = Regex("[0-9a-f]{32}")
+        private val localServer = Regex("http://(127\\.0\\.0\\.1|localhost|10\\.0\\.2\\.2)(:\\d+)?/?")
+        private const val PIECE = 64 * 1024
     }
 }
 

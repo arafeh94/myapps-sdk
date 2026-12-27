@@ -54,6 +54,11 @@ namespace MyAppsSdk
     /// <summary>The limits are in bytes, of the text as JSON.</summary>
     public sealed class CloudAi { public AiState State; public int QuestionLimit = 64 * 1024, AnswerLimit = 256 * 1024; }
 
+    /// <summary>A file that this app keeps for this person. Received: how much has arrived. Until: when it goes, in UTC. Removed: files that made room for this one.</summary>
+    public sealed class CloudFile { public string Id, Type; public long Size, Received; public bool Done; public DateTime Until; public IList<string> Removed; }
+    /// <summary>In bytes. Biggest is the most that one file may have.</summary>
+    public sealed class CloudSpace { public long Used, Limit, Biggest; public IList<CloudFile> Files; }
+
     public sealed class CloudOptions
     {
         /// <summary>The app's name in the store, such as com.arafeh.clipvault.</summary>
@@ -347,6 +352,157 @@ namespace MyAppsSdk
             }
         }
 
+        // ---------------------------------------------------------------- files with an end date, for this person's other devices
+
+        static readonly Regex FileId = new Regex(@"\A[0-9a-f]{32}\z"); const int Piece = 64 * 1024;
+        readonly HashSet<string> moving = new HashSet<string>();
+
+        /// <summary>For a new file. Keep it: starting again with the same id and the same file goes on with it.</summary>
+        public static string NewFileId() { return Guid.NewGuid().ToString("N"); }
+
+        /// <summary>
+        /// Keeps a file for 1 to 7 days, from when all of it arrived. After a break it goes on by itself, and gives up with "offline" when nothing moved for
+        /// about a minute; the same call again goes on where it was, also after a cancel. Nobody can write to the file meanwhile. progress gets how much is
+        /// there, of how much, on a background thread and at most four times a second. Throws a CloudException; codes: docs/files.md of My Apps, section 1.
+        /// </summary>
+        public Task<CloudFile> Upload(string id, string path, string type, int days = 7, Action<long, long> progress = null, CancellationToken cancel = default(CancellationToken))
+        {
+            return Move(id, cancel, delegate(Going g)
+            {
+                using (var from = Here(delegate { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }))
+                {
+                    var said = Try(g, "POST", "/v1/files", new Dictionary<string, object> { { "id", id }, { "size", from.Length }, { "type", type }, { "days", days } }); object r;
+                    var removed = said.TryGetValue("removed", out r) ? ((IEnumerable)r).Cast<string>().ToArray() : new string[0]; var f = FileFrom(said["file"], removed);
+                    while (!f.Done)
+                    {
+                        g.Moved(f.Received, f.Size, progress); var before = f.Received;
+                        try { f = FileFrom(SendPart(g, f, (string)said["ticket"], Convert.ToInt32(said["part"], CultureInfo.InvariantCulture), from, progress)["file"], removed); }
+                        catch (Exception e) { Rest(g, e); said = Try(g, "POST", "/v1/files/" + id + "/put", new Dictionary<string, object>()); f = FileFrom(said["file"], removed); }
+                        if (f.Received > before) g.Tries = 0;
+                    }
+                    g.Moved(f.Size, f.Size, progress); return f;
+                }
+            });
+        }
+
+        /// <summary>Written next to path first, as "path.id.part", and path is replaced when all of it is here. After a cancel that part stays, for the next time.</summary>
+        public Task Download(string id, string path, Action<long, long> progress = null, CancellationToken cancel = default(CancellationToken))
+        {
+            return Move(id, cancel, delegate(Going g)
+            {
+                var part = path + "." + id + ".part";
+                using (var to = Here(delegate { return new FileStream(part, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read); }))
+                    while (true)
+                    {
+                        var said = Try(g, "POST", "/v1/files/" + id + "/get", new Dictionary<string, object>()); var size = FileFrom(said["file"], null).Size;
+                        if (to.Length > size) Here(delegate { to.SetLength(0); return 0; });
+                        if (to.Length == size) { Here(delegate { to.Flush(true); return 0; }); break; }
+                        var before = to.Length; try { GetRest(g, id, (string)said["ticket"], to, size, progress); } catch (Exception e) { if (to.Length > before) g.Tries = 0; Rest(g, e); }
+                    }
+                Here(delegate { if (File.Exists(path)) File.Replace(part, path, null); else File.Move(part, path); return 0; }); return true;
+            });
+        }
+
+        /// <summary>One that is gone counts as deleted. Cancel its upload first.</summary>
+        public Task DeleteFile(string id) { if (id == null || !FileId.IsMatch(id)) throw new ArgumentException("An id has 32 hex digits"); return Task.Run(delegate { Try(Begin(CancellationToken.None), "POST", "/v1/files/" + id + "/delete", new Dictionary<string, object>()); }); }
+
+        /// <summary>How much this app may keep for this person, and what is there, the newest first.</summary>
+        public Task<CloudSpace> GetSpace()
+        {
+            return Task.Run(delegate
+            {
+                var s = Try(Begin(CancellationToken.None), "GET", "/v1/files", null);
+                return new CloudSpace { Used = Convert.ToInt64(s["used"], CultureInfo.InvariantCulture), Limit = Convert.ToInt64(s["limit"], CultureInfo.InvariantCulture), Biggest = Convert.ToInt64(s["biggest"], CultureInfo.InvariantCulture), Files = ((IEnumerable)s["files"]).Cast<object>().Select(f => FileFrom(f, null)).ToArray() };
+            });
+        }
+
+        /// <summary>One file on its way: whose key, how often it was tried since something moved, and when that was told.</summary>
+        sealed class Going
+        {
+            public string Key; public CancellationToken Cancel; public int Tries; int told; bool any;
+            public void Moved(long now, long all, Action<long, long> progress)
+            {
+                if (progress == null || Cancel.IsCancellationRequested || (any && now < all && unchecked(Environment.TickCount - told) < 250)) return;
+                any = true; told = Environment.TickCount; progress(now, all);
+            }
+        }
+        Going Begin(CancellationToken cancel) { lock (gate) { if (key == null) throw new CloudException("Sign in first.", "signed-out"); return new Going { Key = key, Cancel = cancel }; } }
+
+        Task<T> Move<T>(string id, CancellationToken cancel, Func<Going, T> work)
+        {
+            if (id == null || !FileId.IsMatch(id)) throw new ArgumentException("An id has 32 hex digits");
+            return Task.Run(delegate
+            {
+                var g = Begin(cancel); lock (moving) if (!moving.Add(id)) throw new CloudException("This file is on its way already.", "going");
+                try { return work(g); } finally { lock (moving) moving.Remove(id); }
+            }, cancel);
+        }
+
+        static CloudFile FileFrom(object said, IList<string> removed)
+        {
+            var f = (Dictionary<string, object>)said;
+            return new CloudFile { Id = (string)f["id"], Size = Convert.ToInt64(f["size"], CultureInfo.InvariantCulture), Type = (string)f["type"], Received = Convert.ToInt64(f["received"], CultureInfo.InvariantCulture), Done = (bool)f["done"], Until = Epoch.AddMilliseconds(Convert.ToInt64(f["until"], CultureInfo.InvariantCulture)), Removed = removed ?? new string[0] };
+        }
+
+        Dictionary<string, object> Try(Going g, string method, string path, Dictionary<string, object> body) { while (true) try { return Ask(method, path, body, g.Key, g.Cancel); } catch (Exception e) { Rest(g, e); } }
+        /// <summary>Waits before the next try, or throws what no other try will change.</summary>
+        void Rest(Going g, Exception e)
+        {
+            if (stop.WaitOne(0)) throw new OperationCanceledException(); g.Cancel.ThrowIfCancellationRequested();
+            var c = e as CloudException; var code = c == null ? null : c.Code; int wait;
+            if (code == "too-many") wait = 5000; // its turn comes
+            else
+            {
+                if (c == null ? !(e is IOException) : code != null && Array.IndexOf(new[] { "offline", "ticket", "offset", "busy", "slow-down" }, code) < 0) { if (code == "signed-out") wake.Set(); System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e).Throw(); }
+                if (++g.Tries > 7) throw new CloudException("Can't reach My Apps.", "offline", e); wait = Math.Min(16000, 250 << g.Tries) + (Environment.TickCount & 255);
+            }
+            WaitHandle.WaitAny(new[] { stop, g.Cancel.WaitHandle }, wait); if (stop.WaitOne(0)) throw new OperationCanceledException(); g.Cancel.ThrowIfCancellationRequested();
+        }
+        /// <summary>What goes wrong in here is this PC's, not the line's: trying again doesn't help.</summary>
+        static T Here<T>(Func<T> what) { try { return what(); } catch (Exception e) { if (e is IOException || e is UnauthorizedAccessException) throw new CloudException("Can't read or write that file.", "disk", e); throw; } }
+
+        Dictionary<string, object> SendPart(Going g, CloudFile f, string ticket, int most, FileStream from, Action<long, long> progress)
+        {
+            var length = Math.Min(most, f.Size - f.Received); var r = Request("PUT", "/v1/files/" + f.Id + "/data", ticket);
+            try
+            {
+                using (g.Cancel.Register(r.Abort))
+                {
+                    r.Header("Upload-Offset", f.Received.ToString(CultureInfo.InvariantCulture)); Here(delegate { from.Position = f.Received; return 0; });
+                    r.Put(length, delegate(Stream to)
+                    {
+                        var b = new byte[Piece];
+                        for (long sent = 0; sent < length;)
+                        {
+                            var n = Here(delegate { return from.Read(b, 0, (int)Math.Min(b.Length, length - sent)); }); if (n == 0) throw new CloudException("The file changed while it was sent.", "changed");
+                            to.Write(b, 0, n); sent += n; r.Alive(); g.Moved(f.Received + sent, f.Size, progress);
+                        }
+                    });
+                    return Said(r);
+                }
+            }
+            finally { Done(r); }
+        }
+        void GetRest(Going g, string id, string ticket, FileStream to, long size, Action<long, long> progress)
+        {
+            var at = to.Length; var r = Request("GET", "/v1/files/" + id + "/data", ticket);
+            try
+            {
+                using (g.Cancel.Register(r.Abort))
+                {
+                    if (at > 0) r.From(at); r.Go(null, 60000); if (r.Status >= 400) Said(r);
+                    if (r.Status != (at > 0 ? 206 : 200) || (at > 0 && r.Range != "bytes " + at.ToString(CultureInfo.InvariantCulture) + "-" + (size - 1).ToString(CultureInfo.InvariantCulture) + "/" + size.ToString(CultureInfo.InvariantCulture))) throw new IOException("Another part came");
+                    var b = new byte[Piece]; int n; Here(delegate { to.Position = at; return 0; }); g.Moved(at, size, progress);
+                    while ((n = r.Body.Read(b, 0, b.Length)) > 0)
+                    {
+                        if (at + n > size) throw new IOException("Too much came"); Here(delegate { to.Write(b, 0, n); return 0; }); at += n; g.Moved(at, size, progress);
+                    }
+                    if (at != size) throw new IOException("Not all of it came");
+                }
+            }
+            finally { try { Here(delegate { to.Flush(); return 0; }); } finally { Done(r); } }
+        }
+
         /// <summary>Signs this app out here. When the server can't be reached the key is still forgotten on this PC.</summary>
         public Task SignOut()
         {
@@ -508,33 +664,39 @@ namespace MyAppsSdk
         void Done(Call r) { if (r == null) return; lock (open) open.Remove(r); r.Abort(); }
         void HangUp() { lock (open) foreach (var r in open.ToArray()) r.Abort(); }
 
-        Dictionary<string, object> Ask(string method, string path, Dictionary<string, object> body, string k)
+        Dictionary<string, object> Ask(string method, string path, Dictionary<string, object> body, string k, CancellationToken cancel = default(CancellationToken))
         {
             var r = Request(method, path, k);
             try
             {
-                r.Go(body == null ? null : Bytes(body), 30000); Dictionary<string, object> said;
-                using (var all = new MemoryStream())
+                using (cancel.Register(r.Abort))
                 {
-                    r.Body.CopyTo(all);
-                    if (r.Status < 400)
-                    {
-                        if (r.Date != default(DateTime)) lock (gate) { var off = (long)(r.Date - DateTime.UtcNow).TotalMilliseconds; clock = Math.Abs(off) < 5000 ? 0 : off; }
-                        return Parse(all.ToArray());
-                    }
-                    try { said = Parse(all.ToArray()); } catch (Exception x) { if (!(x is ArgumentException || x is InvalidOperationException)) throw; said = null; }
+                    r.Go(body == null ? null : Bytes(body), 30000); var said = Said(r);
+                    if (r.Date != default(DateTime)) lock (gate) { var off = (long)(r.Date - DateTime.UtcNow).TotalMilliseconds; clock = Math.Abs(off) < 5000 ? 0 : off; }
+                    return said;
                 }
-                object text = null, code = null; if (said != null) { said.TryGetValue("error", out text); said.TryGetValue("code", out code); }
-                throw new CloudException(text as string ?? "My Apps answered " + r.Status, code as string);
             }
             catch (IOException e) { throw new CloudException("Can't reach My Apps.", "offline", e); }
             finally { Done(r); }
         }
 
+        /// <summary>The answer, or what was refused as a CloudException.</summary>
+        static Dictionary<string, object> Said(Call r)
+        {
+            Dictionary<string, object> said;
+            using (var all = new MemoryStream())
+            {
+                r.Body.CopyTo(all); if (r.Status < 400) return Parse(all.ToArray());
+                try { said = Parse(all.ToArray()); } catch (Exception x) { if (!(x is ArgumentException || x is InvalidOperationException)) throw; said = null; }
+            }
+            object text = null, code = null; if (said != null) { said.TryGetValue("error", out text); said.TryGetValue("code", out code); }
+            throw new CloudException(text as string ?? "My Apps answered " + r.Status, code as string);
+        }
+
         /// <summary>One question to the server. Go gives an answer of any kind or throws an IOException; Abort ends it from any thread.</summary>
         sealed class Call
         {
-            public int Status; public DateTime Date; public Stream Body;
+            public int Status; public DateTime Date; public Stream Body; public string Range;
 #if NET
             static readonly HttpClient web = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, PooledConnectionLifetime = TimeSpan.FromMinutes(10) }) { Timeout = Timeout.InfiniteTimeSpan };
             readonly HttpRequestMessage ask; readonly CancellationTokenSource stop = new CancellationTokenSource(); HttpResponseMessage answer;
@@ -545,6 +707,37 @@ namespace MyAppsSdk
                 if (key != null) ask.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
             }
 
+            public void Header(string name, string value) { ask.Headers.TryAddWithoutValidation(name, value); }
+            public void From(long at) { ask.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(at, null); }
+
+            CancellationTokenSource patience;
+            /// <summary>Something moved: the server has another minute.</summary>
+            public void Alive() { var p = patience; if (p != null) p.CancelAfter(60000); }
+            /// <summary>Sends what `write` writes, which is `length` bytes, without keeping it.</summary>
+            public void Put(long length, Action<Stream> write)
+            {
+                var body = new Written(length, write); ask.Content = body; body.Headers.TryAddWithoutValidation("Content-Type", "application/octet-stream");
+                try
+                {
+                    using (patience = CancellationTokenSource.CreateLinkedTokenSource(stop.Token)) { Alive(); answer = web.Send(ask, HttpCompletionOption.ResponseHeadersRead, patience.Token); }
+                    Status = (int)answer.StatusCode; Body = new Patient(answer.Content.ReadAsStream(stop.Token), 60000, stop.Token);
+                }
+                catch (Exception e)
+                {
+                    if (body.Problem is CloudException) throw body.Problem;
+                    if (e is HttpRequestException || e is OperationCanceledException || e is ObjectDisposedException) throw new IOException(e.Message, e); throw;
+                }
+                finally { patience = null; }
+            }
+            sealed class Written : HttpContent
+            {
+                readonly long length; readonly Action<Stream> write; public Exception Problem;
+                public Written(long length, Action<Stream> write) { this.length = length; this.write = write; }
+                protected override bool TryComputeLength(out long n) { n = length; return true; }
+                protected override void SerializeToStream(Stream to, TransportContext context, CancellationToken cancel) { try { write(to); } catch (Exception e) { Problem = e; throw; } }
+                protected override Task SerializeToStreamAsync(Stream to, TransportContext context) { SerializeToStream(to, context, CancellationToken.None); return Task.CompletedTask; }
+            }
+
             /// <summary>quiet: how many milliseconds the server may say nothing while its answer comes in.</summary>
             public void Go(byte[] body, int quiet)
             {
@@ -553,7 +746,7 @@ namespace MyAppsSdk
                 {
                     // Half a minute, and more for something big on a slow line.
                     using (var t = CancellationTokenSource.CreateLinkedTokenSource(stop.Token)) { t.CancelAfter(30000 + (body == null ? 0 : body.Length / 32)); answer = web.Send(ask, HttpCompletionOption.ResponseHeadersRead, t.Token); }
-                    Status = (int)answer.StatusCode; if (answer.Headers.Date != null) Date = answer.Headers.Date.Value.UtcDateTime; Body = new Patient(answer.Content.ReadAsStream(stop.Token), quiet, stop.Token);
+                    Status = (int)answer.StatusCode; if (answer.Headers.Date != null) Date = answer.Headers.Date.Value.UtcDateTime; if (answer.Content.Headers.ContentRange != null) Range = answer.Content.Headers.ContentRange.ToString(); Body = new Patient(answer.Content.ReadAsStream(stop.Token), quiet, stop.Token);
                 }
                 catch (Exception e) { if (e is HttpRequestException || e is OperationCanceledException || e is ObjectDisposedException) throw new IOException(e.Message, e); throw; }
             }
@@ -587,10 +780,23 @@ namespace MyAppsSdk
                 if (key != null) ask.Headers["Authorization"] = "Bearer " + key;
             }
 
+            public void Header(string name, string value) { ask.Headers[name] = value; }
+            public void From(long at) { ask.AddRange(at); }
+            /// <summary>.NET Framework gives each write its own time.</summary>
+            public void Alive() { }
+            /// <summary>Sends what `write` writes, which is `length` bytes, without keeping it.</summary>
+            public void Put(long length, Action<Stream> write)
+            {
+                ask.Timeout = ask.ReadWriteTimeout = 60000; ask.ContentType = "application/octet-stream"; ask.ContentLength = length; ask.AllowWriteStreamBuffering = false; ask.ServicePoint.Expect100Continue = false;
+                try { var s = ask.GetRequestStream(); try { write(s); s.Close(); } catch { ask.Abort(); throw; } }
+                catch (Exception e) { if (e is WebException || e is ObjectDisposedException) throw new IOException(e.Message, e); throw; }
+                Answer();
+            }
+
             /// <summary>quiet: how many milliseconds the server may say nothing while its answer comes in.</summary>
             public void Go(byte[] body, int quiet)
             {
-                ask.ReadWriteTimeout = quiet; HttpWebResponse a;
+                ask.ReadWriteTimeout = quiet;
                 try
                 {
                     if (body != null)
@@ -598,10 +804,14 @@ namespace MyAppsSdk
                         ask.ContentType = "application/json"; ask.ContentLength = body.Length;
                         using (var s = ask.GetRequestStream()) for (var at = 0; at < body.Length; at += 65536) s.Write(body, at, Math.Min(65536, body.Length - at)); // in pieces, so a slow line has time for each
                     }
-                    a = (HttpWebResponse)ask.GetResponse();
                 }
-                catch (WebException e) { a = e.Response as HttpWebResponse; if (a == null) throw new IOException(e.Message, e); }
-                Status = (int)a.StatusCode; Body = a.GetResponseStream();
+                catch (WebException e) { if (!(e.Response is HttpWebResponse)) throw new IOException(e.Message, e); } // it has answered already
+                Answer();
+            }
+            void Answer()
+            {
+                HttpWebResponse a; try { a = (HttpWebResponse)ask.GetResponse(); } catch (WebException e) { a = e.Response as HttpWebResponse; if (a == null) throw new IOException(e.Message, e); }
+                Status = (int)a.StatusCode; Range = a.Headers["Content-Range"]; Body = a.GetResponseStream();
                 DateTime d; if (DateTime.TryParseExact(a.Headers["Date"], "r", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out d)) Date = d;
             }
             public void Abort() { ask.Abort(); }
