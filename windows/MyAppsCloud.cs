@@ -867,7 +867,7 @@ namespace MyAppsSdk
         static Dictionary<string, object> Parse(byte[] json) { return Json().Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(json)); }
 #endif
 
-        static bool Expected(Exception e) { return e is CloudException || e is IOException || e is OperationCanceledException || e is ObjectDisposedException; }
+        static bool Expected(Exception e) { return e is CloudException || e is WebException || e is IOException || e is OperationCanceledException || e is ObjectDisposedException; }
 
         void Say(CloudStatus s) { lock (gate) { if (status == s) return; status = s; } var f = StatusChanged; if (f != null) Safely(delegate { f(s); }); }
         void Safely(Action a) { try { a(); } catch (Exception e) { o.Log(e); } }
