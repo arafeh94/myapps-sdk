@@ -30,6 +30,7 @@ cloud.Delete("pin-42");
   program is from that package. `Folder` can be the package's `LocalState`.
 - The constructor, `Start` and `Save` never look for My Apps or start it. Only `HasMyApps`, `SignIn`, `OpenMyApps` and what asks the AI do.
 - `GetAi`, `AllowAi`, `Ask` and `AskParts` ask the AI on this PC: see the first page.
-- `OpenMyApps` opens the person's account in My Apps.
+- `OpenMyApps()` opens the person's account in My Apps. `OpenMyApps("com.arafeh.retouch")` opens that app's page, or its web page when My Apps is not on the PC.
+  My Apps up to 1.5 opens on the account or the store instead of the app's page.
 - The server must know the app too: its name goes in `cloud/apps.json` of [myapps](https://github.com/arafeh94/myapps).
 - A small app that uses it is in `example/`.

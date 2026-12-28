@@ -69,6 +69,8 @@ namespace MyAppsSdk
         /// <summary>Where My Apps is, and what it listens on. Only tests change these.</summary>
         public string MyApps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "MyApps", "MyApps.exe");
         public string MyAppsPipe;
+        /// <summary>How a web page is opened: in the browser. Only tests change this.</summary>
+        public Action<string> OpenPage = delegate(string page) { using (Process.Start(new ProcessStartInfo(page) { UseShellExecute = true })) { } };
         public Action<Exception> Log = delegate { };
     }
 
@@ -85,6 +87,7 @@ namespace MyAppsSdk
         // every server takes. Something bigger goes alone, and a server that allows 4 MB for an item takes 25 MB.
         const int Batch = 200, BatchBytes = 2 * 1024 * 1024;
         static readonly Regex GoodId = new Regex(@"\A[A-Za-z0-9_.:-]{1,100}\z");
+        static readonly Regex GoodApp = new Regex(@"\A[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+\z");
         static readonly Regex PartName = new Regex(@"\A[a-z][a-z0-9_]{0,31}\z");
         static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
@@ -200,12 +203,19 @@ namespace MyAppsSdk
         }
 
         /// <summary>Opens My Apps on the person's account, or the page to get it when it is not on this PC.</summary>
-        public Task OpenMyApps()
+        public Task OpenMyApps() { return OpenMyApps(null); }
+
+        /// <summary>
+        /// Opens My Apps on the page of one app, such as com.arafeh.retouch, or that page on the web when My Apps is not on this PC. My Apps up to 1.5
+        /// doesn't know pages yet: it opens on the account or the store. Throws a CloudException when My Apps doesn't answer.
+        /// </summary>
+        public Task OpenMyApps(string app)
         {
+            if (app != null && !GoodApp.IsMatch(app)) throw new ArgumentException("Not the name of an app in the store: " + app);
             return Task.Run(delegate
             {
-                if (HasMyApps) AskMyApps(new Dictionary<string, object> { { "v", 1 }, { "want", "open" } }, CancellationToken.None);
-                else using (Process.Start(new ProcessStartInfo(o.Server + "/") { UseShellExecute = true })) { }
+                if (!HasMyApps) { o.OpenPage(o.Server + (app == null ? "/" : "/app/" + app)); return; }
+                var ask = new Dictionary<string, object> { { "v", 1 }, { "want", "open" } }; if (app != null) ask["app"] = app; AskMyApps(ask, CancellationToken.None);
             });
         }
 
